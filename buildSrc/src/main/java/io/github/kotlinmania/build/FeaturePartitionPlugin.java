@@ -1,6 +1,5 @@
 package io.github.kotlinmania.build;
 
-import java.io.File;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -19,17 +18,19 @@ import org.gradle.api.NamedDomainObjectCollection;
 import org.gradle.api.NamedDomainObjectContainer;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
+import org.gradle.api.Task;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.artifacts.ExternalModuleDependencyBundle;
 import org.gradle.api.artifacts.VersionCatalog;
 import org.gradle.api.artifacts.VersionCatalogsExtension;
 import org.gradle.api.attributes.Attribute;
 import org.gradle.api.attributes.AttributeContainer;
-import org.gradle.api.attributes.Usage;
+import org.gradle.api.file.ConfigurableFileCollection;
 import org.gradle.api.file.FileCollection;
 import org.gradle.api.file.SourceDirectorySet;
 import org.gradle.api.provider.Provider;
-import org.gradle.api.tasks.Exec;
+import org.gradle.api.tasks.TaskCollection;
+import org.gradle.api.tasks.TaskProvider;
 import org.gradle.api.tasks.bundling.Jar;
 import org.gradle.api.tasks.testing.Test;
 
@@ -113,9 +114,36 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         for (FeatureSpec spec : specs) {
             IdeSourceSetSupport.registerSourceSetDir(spec.camelName() + "Main", spec.mainRelPath());
             IdeSourceSetSupport.registerSourceSetDir(spec.camelName() + "Test", spec.testRelPath());
-            IdeSourceSetSupport.registerSourceSetDir("feature" + spec.capName() + "NativeMain", "src/native/nativeMain");
-            IdeSourceSetSupport.registerSourceSetDir("feature" + spec.capName() + "JvmMain", "src/jvm/jvmMain");
-            IdeSourceSetSupport.registerSourceSetDir("feature" + spec.capName() + "JsMain", "src/js/jsMain");
+            for (String targetName : spec.eligibleTargets()) {
+                IdeSourceSetSupport.registerSourceSetDir(
+                    targetName + "Feature" + spec.capName(),
+                    spec.baseDirRel() + "/targets/" + targetName + "Main"
+                );
+                IdeSourceSetSupport.registerSourceSetDir(
+                    targetName + "Feature" + spec.capName() + "Test",
+                    spec.baseDirRel() + "/targets/" + targetName + "Test"
+                );
+            }
+            if (!spec.ffiActualPatterns().isEmpty()) {
+                if (hasAnyNativeTarget(spec.eligibleTargets())) {
+                    IdeSourceSetSupport.registerSourceSetDir(
+                        "feature" + spec.capName() + "NativeMain",
+                        spec.baseDirRel() + "/ffi/nativeMain"
+                    );
+                }
+                if (spec.eligibleTargets().contains("jvm")) {
+                    IdeSourceSetSupport.registerSourceSetDir(
+                        "feature" + spec.capName() + "JvmMain",
+                        spec.baseDirRel() + "/ffi/jvmMain"
+                    );
+                }
+                if (spec.eligibleTargets().contains("js")) {
+                    IdeSourceSetSupport.registerSourceSetDir(
+                        "feature" + spec.capName() + "JsMain",
+                        spec.baseDirRel() + "/ffi/jsMain"
+                    );
+                }
+            }
         }
     }
 
@@ -139,7 +167,16 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         if (!specs.isEmpty()) {
             excludeFfiActualsFromMainSourceSets(sourceSets, specs);
             VersionCatalog libs = resolveVersionCatalog(project);
-            List<Provider<ExternalModuleDependencyBundle>> commonImplBundles = resolveCommonBundles(project, libs);
+            List<Provider<ExternalModuleDependencyBundle>> commonImplBundles = resolveCommonBundles(
+                project,
+                libs,
+                List.of("project.dependencies.commonMainBundle", "project.dependencies.commonMainApiBundle")
+            );
+            List<Provider<ExternalModuleDependencyBundle>> commonTestBundles = resolveCommonBundles(
+                project,
+                libs,
+                List.of("project.dependencies.commonTestBundle")
+            );
             Map<String, Map<String, Object>> compilationsByTargetAndFeature = new LinkedHashMap<>();
 
             for (FeatureSpec spec : specs) {
@@ -149,19 +186,40 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
                 Object featureMain = createFeatureMainSourceSet(sourceSets, spec, libs, commonImplBundles);
 
                 Object featureNativeMain = null;
-                if (!spec.ffiActualPatterns().isEmpty() && anyNativeTarget(targets, spec.eligibleTargets())) {
-                    featureNativeMain = createFfiFilteredSourceSet(
-                        sourceSets,
-                        "feature" + spec.capName() + "NativeMain",
-                        featureMain,
-                        "src/native/nativeMain",
-                        spec.ffiActualPatterns()
-                    );
+                Object featureJvmMain = null;
+                Object featureJsMain = null;
+                if (!spec.ffiActualPatterns().isEmpty()) {
+                    if (anyNativeTarget(targets, spec.eligibleTargets())) {
+                        featureNativeMain = createFfiActualSourceSet(
+                            sourceSets,
+                            "feature" + spec.capName() + "NativeMain",
+                            featureMain,
+                            spec.baseDirRel() + "/ffi/nativeMain"
+                        );
+                    }
+                    if (spec.eligibleTargets().contains("jvm") && targets.findByName("jvm") != null) {
+                        featureJvmMain = createFfiActualSourceSet(
+                            sourceSets,
+                            "feature" + spec.capName() + "JvmMain",
+                            featureMain,
+                            spec.baseDirRel() + "/ffi/jvmMain"
+                        );
+                    }
+                    if (spec.eligibleTargets().contains("js") && targets.findByName("js") != null) {
+                        featureJsMain = createFfiActualSourceSet(
+                            sourceSets,
+                            "feature" + spec.capName() + "JsMain",
+                            featureMain,
+                            spec.baseDirRel() + "/ffi/jsMain"
+                        );
+                    }
                 }
 
                 Object featureTest = null;
                 if (project.file(spec.testRelPath() + "/kotlin").isDirectory()) {
-                    featureTest = createFeatureTestSourceSet(sourceSets, spec, libs, commonImplBundles);
+                    List<Provider<ExternalModuleDependencyBundle>> testBundles = new ArrayList<>(commonImplBundles);
+                    testBundles.addAll(commonTestBundles);
+                    featureTest = createFeatureTestSourceSet(sourceSets, spec, libs, testBundles);
                 }
 
                 for (Named target : targets) {
@@ -177,21 +235,35 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
 
                     Object compDefaultSs = invokeNoArg(featureComp, "getDefaultSourceSet");
                     attachFeatureSourceParents(
-                        sourceSets,
                         target,
-                        spec,
                         compDefaultSs,
                         featureMain,
-                        featureNativeMain
+                        featureNativeMain,
+                        featureJvmMain,
+                        featureJsMain
                     );
+
+                    if (isNativeTarget(target)) {
+                        attachFeatureCinterops(project, mainComp, compDefaultSs);
+                    }
+                    if ("js".equals(targetName)) {
+                        wireJsYarnLockDependency(project, invokeNoArg(featureComp, "getCompileTaskProvider"));
+                        wireJsResourceYarnLockTasks(project, spec);
+                    }
 
                     exposeCapabilityVariant(project, target, spec, featureComp);
                     mainCompileTasks.add(invokeNoArg(featureComp, "getCompileTaskProvider"));
 
                     if (featureTest != null) {
-                        Object testComp = createFeatureTestCompilation(target, spec, mainComp, featureComp);
+                        Object testComp = createFeatureTestCompilation(target, spec, mainComp, featureComp, targetComps);
                         Object testDefaultSs = invokeNoArg(testComp, "getDefaultSourceSet");
                         invokeOneArg(testDefaultSs, "dependsOn", featureTest);
+                        if (isNativeTarget(target)) {
+                            attachFeatureCinterops(project, mainComp, testDefaultSs);
+                        }
+                        if ("js".equals(targetName)) {
+                            wireJsYarnLockDependency(project, invokeNoArg(testComp, "getCompileTaskProvider"));
+                        }
                         Object hostTestTask = registerFeatureTestTask(project, target, spec, testComp);
                         if (hostTestTask != null) {
                             featureTestTasks.add(hostTestTask);
@@ -291,45 +363,53 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         return ss;
     }
 
-    private static Object createFfiFilteredSourceSet(
+    private static Object createFfiActualSourceSet(
         NamedDomainObjectContainer<Object> sourceSets,
         String ssName,
         Object parentSs,
-        String baseRelDir,
-        List<String> includePatterns
+        String isolatedRelDir
     ) {
         Object ss = sourceSets.maybeCreate(ssName);
         invokeOneArg(ss, "dependsOn", parentSs);
-        setSingleKotlinSrcDir(ss, baseRelDir + "/kotlin");
-        SourceDirectorySet kotlinDirs = (SourceDirectorySet) invokeNoArg(ss, "getKotlin");
-        kotlinDirs.include(includePatterns);
+        setSingleKotlinSrcDir(ss, isolatedRelDir + "/kotlin");
         return ss;
     }
 
     private static void attachFeatureSourceParents(
-        NamedDomainObjectContainer<Object> sourceSets,
         Named target,
-        FeatureSpec spec,
         Object compDefaultSs,
         Object featureMain,
-        Object featureNativeMain
+        Object featureNativeMain,
+        Object featureJvmMain,
+        Object featureJsMain
     ) {
         String targetName = target.getName();
         if (featureNativeMain != null && isNativeTarget(target)) {
             invokeOneArg(compDefaultSs, "dependsOn", featureNativeMain);
-            return;
+        } else if (featureJvmMain != null && "jvm".equals(targetName)) {
+            invokeOneArg(compDefaultSs, "dependsOn", featureJvmMain);
+        } else if (featureJsMain != null && "js".equals(targetName)) {
+            invokeOneArg(compDefaultSs, "dependsOn", featureJsMain);
+        } else {
+            invokeOneArg(compDefaultSs, "dependsOn", featureMain);
         }
-        invokeOneArg(compDefaultSs, "dependsOn", featureMain);
-        if (spec.ffiActualPatterns().isEmpty()) {
-            return;
-        }
-        if ("jvm".equals(targetName)) {
-            setSingleKotlinSrcDir(compDefaultSs, "src/jvm/jvmMain/kotlin");
-            ((SourceDirectorySet) invokeNoArg(compDefaultSs, "getKotlin")).include(spec.ffiActualPatterns());
-        } else if ("js".equals(targetName)) {
-            setSingleKotlinSrcDir(compDefaultSs, "src/js/jsMain/kotlin");
-            ((SourceDirectorySet) invokeNoArg(compDefaultSs, "getKotlin")).include(spec.ffiActualPatterns());
-        }
+    }
+
+    private static void attachFeatureCinterops(
+        Project project,
+        Object mainComp,
+        Object targetSourceSet
+    ) {
+        @SuppressWarnings("unchecked")
+        NamedDomainObjectContainer<Object> cinterops =
+            (NamedDomainObjectContainer<Object>) invokeNoArg(mainComp, "getCinterops");
+        cinterops.all(cinterop -> {
+            String taskName = (String) invokeNoArg(cinterop, "getInteropProcessingTaskName");
+            TaskProvider<?> cinteropTask = project.getTasks().named(taskName);
+            ConfigurableFileCollection klibFiles = project.files(cinteropTask.map(t -> t.getOutputs().getFiles()));
+            klibFiles.builtBy(cinteropTask);
+            invokeActionMethod(targetSourceSet, "dependencies", handler -> invokeOneArg(handler, "implementation", klibFiles));
+        });
     }
 
     private static Object createFeatureCompilation(
@@ -338,7 +418,6 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         Object mainComp,
         Map<String, Object> existingTargetComps
     ) {
-        @SuppressWarnings("unchecked")
         NamedDomainObjectContainer<Object> compilations = compilationContainer(target);
         Object featureComp = compilations.create("feature" + spec.capName());
         invokeOneArg(featureComp, "associateWith", mainComp);
@@ -355,12 +434,19 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         Named target,
         FeatureSpec spec,
         Object mainComp,
-        Object featureComp
+        Object featureComp,
+        Map<String, Object> existingTargetComps
     ) {
         NamedDomainObjectContainer<Object> compilations = compilationContainer(target);
         Object testComp = compilations.create("feature" + spec.capName() + "Test");
         invokeOneArg(testComp, "associateWith", mainComp);
         invokeOneArg(testComp, "associateWith", featureComp);
+        for (String depFeature : spec.dependsOnFeatures()) {
+            Object depComp = existingTargetComps.get(depFeature);
+            if (depComp != null) {
+                invokeOneArg(testComp, "associateWith", depComp);
+            }
+        }
         return testComp;
     }
 
@@ -377,9 +463,7 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         String configName = targetName + "Feature" + spec.capName() + "ApiElements";
 
         Object outgoingArtifact;
-        if (isNativeTarget(target)) {
-            outgoingArtifact = invokeNoArg(featureComp, "getCompileTaskProvider");
-        } else {
+        if ("jvm".equals(targetName)) {
             Object output = invokeNoArg(featureComp, "getOutput");
             Object classesDirs = invokeNoArg(output, "getClassesDirs");
             outgoingArtifact = project.getTasks().register(
@@ -391,6 +475,8 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
                     jar.from(classesDirs);
                 }
             );
+        } else {
+            outgoingArtifact = invokeNoArg(featureComp, "getCompileTaskProvider");
         }
 
         project.getConfigurations().create(configName, cfg -> {
@@ -406,18 +492,10 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
 
     @SuppressWarnings("unchecked")
     private static void copyTargetAttributes(AttributeContainer src, AttributeContainer dst) {
-        Attribute<Usage> usageAttr = Usage.USAGE_ATTRIBUTE;
-        Usage usage = src.getAttribute(usageAttr);
-        if (usage != null) {
-            dst.attribute(usageAttr, usage);
-        }
         for (Attribute<?> attr : src.keySet()) {
-            String name = attr.getName();
-            if ("org.jetbrains.kotlin.platform.type".equals(name) || "org.jetbrains.kotlin.native.target".equals(name)) {
-                Object val = src.getAttribute(attr);
-                if (val != null) {
-                    dst.attribute((Attribute<Object>) attr, val);
-                }
+            Object val = src.getAttribute(attr);
+            if (val != null) {
+                dst.attribute((Attribute<Object>) attr, val);
             }
         }
     }
@@ -429,8 +507,9 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         Object testComp
     ) {
         String targetName = target.getName();
-        String taskName = targetName + "Feature" + spec.capName() + "Test";
+        String runName = "feature" + spec.capName();
         if ("jvm".equals(targetName)) {
+            String taskName = targetName + "Feature" + spec.capName() + "Test";
             Object output = invokeNoArg(testComp, "getOutput");
             FileCollection testClassesDirs = (FileCollection) invokeNoArg(output, "getClassesDirs");
             FileCollection allOutputs = (FileCollection) invokeNoArg(output, "getAllOutputs");
@@ -441,25 +520,56 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
                 test.setTestClassesDirs(testClassesDirs);
                 test.setClasspath(project.files(allOutputs, runtimeDeps));
                 test.getFilter().setFailOnNoMatchingTests(false);
+                if (project.getTasks().getNames().contains("buildAllTargets")) {
+                    test.mustRunAfter("buildAllTargets");
+                }
             });
         }
-        if (isNativeTarget(target) && isHostRunnableNativeTarget(targetName)) {
+        if ("js".equals(targetName)) {
+            @SuppressWarnings("unchecked")
+            NamedDomainObjectContainer<Object> testRuns =
+                (NamedDomainObjectContainer<Object>) invokeNoArg(target, "getTestRuns");
+            Object testRun = testRuns.create(runName, run -> invokeOneArg(run, "setExecutionSourceFrom", testComp));
+            Object aggTask = invokeNoArg(testRun, "getExecutionTask");
+            wireJsYarnLockDependency(project, aggTask);
+            invokeActionMethod(testRun, "configureAllExecutions", execRun -> {
+                wireJsYarnLockDependency(project, invokeNoArg(execRun, "getExecutionTask"));
+            });
+            return aggTask;
+        }
+        if (isNativeTarget(target) && isNativeTargetWithTests(target)) {
             Object binaries = invokeNoArg(target, "getBinaries");
             Object debugType = invokeNoArg(binaries, "getDEBUG");
-            String binaryPrefix = "feature" + spec.capName();
             Action<Object> configureBinary = testExec -> invokeOneArg(testExec, "setCompilation", testComp);
-            invokeTestBinaryCreation(binaries, binaryPrefix, Collections.singletonList(debugType), configureBinary);
-            Object testBinary = findNativeTestBinary(binaries, binaryPrefix, debugType);
-            Object linkTask = invokeNoArg(testBinary, "getLinkTaskProvider");
-            File binaryFile = (File) invokeNoArg(testBinary, "getOutputFile");
-            return project.getTasks().register(taskName, Exec.class, exec -> {
-                exec.setGroup("verification");
-                exec.setDescription("Runs native host tests for feature '" + spec.name() + "' on " + targetName + ".");
-                exec.dependsOn(linkTask);
-                exec.executable(binaryFile);
-            });
+            invokeTestBinaryCreation(binaries, runName, Collections.singletonList(debugType), configureBinary);
+            Object testBinary = findNativeTestBinary(binaries, runName, debugType);
+            @SuppressWarnings("unchecked")
+            NamedDomainObjectContainer<Object> testRuns =
+                (NamedDomainObjectContainer<Object>) invokeNoArg(target, "getTestRuns");
+            Object testRun = testRuns.create(runName, run -> invokeOneArg(run, "setExecutionSourceFrom", testBinary));
+            return isHostRunnableNativeTarget(targetName) ? invokeNoArg(testRun, "getExecutionTask") : null;
         }
         return null;
+    }
+
+    private static void wireJsYarnLockDependency(Project project, Object taskProviderObj) {
+        TaskCollection<Task> yarnLock = project.getRootProject().getTasks().matching(
+            t -> "kotlinUpgradeYarnLock".equals(t.getName())
+        );
+        if (taskProviderObj instanceof TaskProvider<?> provider) {
+            provider.configure(task -> task.dependsOn(yarnLock));
+        }
+    }
+
+    private static void wireJsResourceYarnLockTasks(Project project, FeatureSpec spec) {
+        String runCap = "Feature" + spec.capName();
+        String mainResTask = "js" + runCap + "ProcessResources";
+        String testResTask = "js" + runCap + "TestProcessResources";
+        TaskCollection<Task> yarnLock = project.getRootProject().getTasks().matching(
+            t -> "kotlinUpgradeYarnLock".equals(t.getName())
+        );
+        project.getTasks().matching(t -> mainResTask.equals(t.getName()) || testResTask.equals(t.getName()))
+            .configureEach(task -> task.dependsOn(yarnLock));
     }
 
     private static void invokeTestBinaryCreation(
@@ -551,13 +661,14 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
 
     private static List<Provider<ExternalModuleDependencyBundle>> resolveCommonBundles(
         Project project,
-        VersionCatalog libs
+        VersionCatalog libs,
+        List<String> propKeys
     ) {
         List<Provider<ExternalModuleDependencyBundle>> result = new ArrayList<>();
         if (libs == null) {
             return result;
         }
-        for (String propKey : List.of("project.dependencies.commonMainBundle", "project.dependencies.commonMainApiBundle")) {
+        for (String propKey : propKeys) {
             String bundleName = prop(project, propKey, "");
             if (!bundleName.isEmpty()) {
                 libs.findBundle(bundleName).ifPresent(result::add);
@@ -662,6 +773,15 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
         return project.getProviders().gradleProperty(key).map(String::trim).getOrElse(defaultValue);
     }
 
+    private static boolean hasAnyNativeTarget(Set<String> eligible) {
+        for (String targetName : eligible) {
+            if (APPLE_TARGETS.contains(targetName) || NON_APPLE_NATIVE_TARGETS.contains(targetName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean anyNativeTarget(NamedDomainObjectCollection<Named> targets, Set<String> eligible) {
         for (Named target : targets) {
             if (eligible.contains(target.getName()) && isNativeTarget(target)) {
@@ -673,6 +793,10 @@ public class FeaturePartitionPlugin implements Plugin<Project> {
 
     private static boolean isNativeTarget(Object target) {
         return hasClassInHierarchy(target.getClass(), "org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget");
+    }
+
+    private static boolean isNativeTargetWithTests(Object target) {
+        return hasClassInHierarchy(target.getClass(), "org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTargetWithTests");
     }
 
     private static boolean hasClassInHierarchy(Class<?> cls, String fqn) {
