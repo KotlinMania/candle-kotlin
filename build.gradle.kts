@@ -59,6 +59,7 @@ plugins {
     alias(libs.plugins.kotlin.allopen)
     `maven-publish`
     signing
+    id("io.github.kotlinmania.feature-partitions")
 }
 
 group = providers.gradleProperty("project.group").getOrElse("io.github.kotlinmania")
