@@ -14,15 +14,14 @@ public class StridedIndex(
     public var stride: List<Int> = emptyList(),
     public var remaining: Int = 0,
 ) : Iterable<Int> {
-    override fun iterator(): kotlin.collections.Iterator<Int> =
-        object : AbstractIterator<Int>() {
-            override fun computeNext() {
-                when (val v = this@StridedIndex.next()) {
-                    null -> done()
-                    else -> setNext(v)
-                }
+    override fun iterator(): Iterator<Int> = object : AbstractIterator<Int>() {
+        override fun computeNext() {
+            when (val v = this@StridedIndex.next()) {
+                null -> done()
+                else -> setNext(v)
             }
         }
+    }
 
     public fun next(): Int? {
         val storageIndex = (this.nextStorageIndex ?: return null)
@@ -41,12 +40,11 @@ public class StridedIndex(
             }
         }
         this.remaining -= 1
-        this.nextStorageIndex =
-            if (updated) {
-                nextStorageIndex
-            } else {
-                null
-            }
+        this.nextStorageIndex = if (updated) {
+            nextStorageIndex
+        } else {
+            null
+        }
         return storageIndex
     }
 
@@ -55,7 +53,7 @@ public class StridedIndex(
     public fun len(): Int = this.remaining
 
     public companion object {
-        internal fun new(dims: List<Int>, stride: List<Int>, startOffset: Int): StridedIndex {
+        public fun new(dims: List<Int>, stride: List<Int>, startOffset: Int): StridedIndex {
             val elemCount: Int = dims.iter().product()
             val nextStorageIndex =
                 if (elemCount == 0) {
@@ -64,26 +62,15 @@ public class StridedIndex(
                     // This applies to the scalar case.
                     startOffset
                 }
-            return StridedIndex(nextStorageIndex = nextStorageIndex, multiIndex = mutableListOf(0, dims.size), dims = dims, stride = stride, remaining = elemCount)
+            return StridedIndex(nextStorageIndex = nextStorageIndex, multiIndex = MutableList(dims.size) { 0 }, dims = dims, stride = stride, remaining = elemCount)
         }
 
-        internal fun fromLayout(l: Layout): StridedIndex = StridedIndex.new(l.dims(), l.stride(), l.startOffset())
+        public fun fromLayout(l: Layout): StridedIndex = StridedIndex.new(l.dims(), l.stride(), l.startOffset())
     }
 }
 
 public sealed class StridedBlocks {
-    public data class SingleBlock(
-        public var startOffset: Int,
-        public var len: Int,
-    ) : StridedBlocks()
-    public data class UniformBlocks(
-        public var startOffset: Int,
-        public var blockLen: Int,
-        public var count: Int,
-        public var srcStride: Int,
-    ) : StridedBlocks()
-    public data class MultipleBlocks(
-        public var blockStartIndex: StridedIndex,
-        public var blockLen: Int,
-    ) : StridedBlocks()
+    public data class SingleBlock(public var startOffset: Int, public var len: Int) : StridedBlocks()
+    public data class UniformBlocks(public var startOffset: Int, public var blockLen: Int, public var count: Int, public var srcStride: Int) : StridedBlocks()
+    public data class MultipleBlocks(public var blockStartIndex: StridedIndex, public var blockLen: Int) : StridedBlocks()
 }

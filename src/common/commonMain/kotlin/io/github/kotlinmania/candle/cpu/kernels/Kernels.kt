@@ -16,9 +16,20 @@ import io.github.kotlinmania.half.F16
 import io.github.kotlinmania.half.f16.fromF32
 import io.github.kotlinmania.numtraits.NumAssign
 import io.github.kotlinmania.rayon.scope
-import io.github.kotlinmania.rustlang.core.mem.ObjectSlotLayout
+import io.github.kotlinmania.rustlang.core.cmp.max
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.intrinsics.kmMaxnumf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmMaxnumf64
+import io.github.kotlinmania.rustlang.core.intrinsics.kmMinnumf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmMinnumf64
+import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+import io.github.kotlinmania.rustlang.core.mem.UnresolvedTypeLayout
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.slice.asMutPtr
+import io.github.kotlinmania.rustlang.core.slice.asPtr
 
 public interface VecOps<T> : NumAssign {
     public fun min(rhs: T): T
@@ -69,18 +80,7 @@ public interface VecOps<T> : NumAssign {
      * The length of `lhs` and `rhs` have to be at least `len`. `res` has to point to a valid
      * element.
      */
-    public fun vecDot(lhs: ConstPtr, rhs: ConstPtr, res: MutPtr, len: Int) {
-        val res1 = res
-        (ObjectSlotLayout<T>()).writeNative((res1).rawAddress, T.zero())
-        for (i in 0 until len) {
-            (res1).let { targetPtr ->
-                val targetLayout = ObjectSlotLayout<T>()
-                var currentValue = targetLayout.readNative(targetPtr.rawAddress)
-                currentValue += ((ObjectSlotLayout<T>()).readNative((ConstPtr((lhs).rawAddress + ((i).toLong() * (ObjectSlotLayout<T>()).strideBytes))).rawAddress) * (ObjectSlotLayout<T>()).readNative((ConstPtr((rhs).rawAddress + ((i).toLong() * (ObjectSlotLayout<T>()).strideBytes))).rawAddress))
-                targetLayout.writeNative(targetPtr.rawAddress, currentValue)
-            }
-        }
-    }
+    public fun vecDot(lhs: ConstPtr, rhs: ConstPtr, res: MutPtr, len: Int)
 
     /**
      * Sum of all elements in a vector.
@@ -90,18 +90,7 @@ public interface VecOps<T> : NumAssign {
      * The length of `xs` must be at least `len`. `res` has to point to a valid
      * element.
      */
-    public fun vecReduceSum(xs: ConstPtr, res: MutPtr, len: Int) {
-        val res1 = res
-        (ObjectSlotLayout<T>()).writeNative((res1).rawAddress, T.zero())
-        for (i in 0 until len) {
-            (res1).let { targetPtr ->
-                val targetLayout = ObjectSlotLayout<T>()
-                var currentValue = targetLayout.readNative(targetPtr.rawAddress)
-                currentValue += ((ObjectSlotLayout<T>()).readNative((ConstPtr((xs).rawAddress + ((i).toLong() * (ObjectSlotLayout<T>()).strideBytes))).rawAddress))
-                targetLayout.writeNative(targetPtr.rawAddress, currentValue)
-            }
-        }
-    }
+    public fun vecReduceSum(xs: ConstPtr, res: MutPtr, len: Int)
 
     /**
      * Maximum element in a non-empty vector.
@@ -113,9 +102,9 @@ public interface VecOps<T> : NumAssign {
      */
     public fun vecReduceMax(xs: ConstPtr, res: MutPtr, len: Int) {
         val res1 = res
-        (ObjectSlotLayout<T>()).writeNative((res1).rawAddress, (ObjectSlotLayout<T>()).readNative((xs).rawAddress))
+        (UnresolvedTypeLayout<T>()).writeNative((res1).rawAddress, (UnresolvedTypeLayout<T>()).readNative((xs).rawAddress))
         for (i in 1 until len) {
-            (ObjectSlotLayout<T>()).writeNative((res1).rawAddress, (ObjectSlotLayout<T>()).readNative((res1).rawAddress).max((ObjectSlotLayout<T>()).readNative((ConstPtr((xs).rawAddress + ((i).toLong() * (ObjectSlotLayout<T>()).strideBytes))).rawAddress)))
+            (UnresolvedTypeLayout<T>()).writeNative((res1).rawAddress, (UnresolvedTypeLayout<T>()).readNative((res1).rawAddress).max((UnresolvedTypeLayout<T>()).readNative((xs.add(i.toInt(), UnresolvedTypeLayout<T>())).rawAddress)))
         }
     }
 
@@ -129,16 +118,16 @@ public interface VecOps<T> : NumAssign {
      */
     public fun vecReduceMin(xs: ConstPtr, res: MutPtr, len: Int) {
         val res1 = res
-        (ObjectSlotLayout<T>()).writeNative((res1).rawAddress, (ObjectSlotLayout<T>()).readNative((xs).rawAddress))
+        (UnresolvedTypeLayout<T>()).writeNative((res1).rawAddress, (UnresolvedTypeLayout<T>()).readNative((xs).rawAddress))
         for (i in 1 until len) {
-            (ObjectSlotLayout<T>()).writeNative((res1).rawAddress, (ObjectSlotLayout<T>()).readNative((res1).rawAddress).min((ObjectSlotLayout<T>()).readNative((ConstPtr((xs).rawAddress + ((i).toLong() * (ObjectSlotLayout<T>()).strideBytes))).rawAddress)))
+            (UnresolvedTypeLayout<T>()).writeNative((res1).rawAddress, (UnresolvedTypeLayout<T>()).readNative((res1).rawAddress).min((UnresolvedTypeLayout<T>()).readNative((xs.add(i.toInt(), UnresolvedTypeLayout<T>())).rawAddress)))
         }
     }
 }
 
-public fun Float.min(other: Float): Float = Float.min(this, other)
+public fun Float.min(other: Float): Float = kmMinnumf32(this, other)
 
-public fun Float.max(other: Float): Float = Float.max(this, other)
+public fun Float.max(other: Float): Float = kmMaxnumf32(this, other)
 
 public fun vecOpsVecAddFloat(lhs: List<Float>, rhs: List<Float>, res: MutableList<Float>) {
     for (i in 0 until minOf(lhs.size, rhs.size, res.size)) {
@@ -148,17 +137,17 @@ public fun vecOpsVecAddFloat(lhs: List<Float>, rhs: List<Float>, res: MutableLis
     }
 }
 
-public fun vecOpsVecDotFloat(lhs: ConstPtr, rhs: ConstPtr, res: MutPtr, len: ULong) {
-    vecDotF32(lhs, rhs, res, len.toInt())
+public fun vecOpsVecDotFloat(lhs: ConstPtr, rhs: ConstPtr, res: MutPtr, len: Int) {
+    vecDotF32(lhs, rhs, res, len)
 }
 
-public fun vecOpsVecReduceSumFloat(xs: ConstPtr, res: MutPtr, len: ULong) {
-    vecSum(xs, res, len.toInt())
+public fun vecOpsVecReduceSumFloat(xs: ConstPtr, res: MutPtr, len: Int) {
+    vecSum(xs, res, len)
 }
 
-public fun F16.min(other: F16): F16 = F16.min(this, other)
+public fun F16.min(other: F16): F16 = F16.fromFloat(kmMinnumf32(this.toFloat(), other.toFloat()))
 
-public fun F16.max(other: F16): F16 = F16.max(this, other)
+public fun F16.max(other: F16): F16 = F16.fromFloat(kmMaxnumf32(this.toFloat(), other.toFloat()))
 
 public fun vecOpsVecAddF16(lhs: List<F16>, rhs: List<F16>, res: MutableList<F16>) {
     vecAddF16(lhs.asPtr(), rhs.asPtr(), res.asMutPtr(), lhs.size)
@@ -172,12 +161,12 @@ public fun vecOpsVecDotF16(lhs: ConstPtr, rhs: ConstPtr, res: MutPtr, len: Int) 
     val res1 = res
     val resF32 = 0.0f
     vecDotF16(lhs, rhs, resF32, len)
-    (ObjectSlotLayout<F16>()).writeNative((res1).rawAddress, fromF32(resF32))
+    (PrimitiveLayouts.F16_LAYOUT).writeNative((res1).rawAddress, fromF32(resF32))
 }
 
-public fun Double.min(other: Double): Double = Double.min(this, other)
+public fun Double.min(other: Double): Double = kmMinnumf64(this, other)
 
-public fun Double.max(other: Double): Double = Double.max(this, other)
+public fun Double.max(other: Double): Double = kmMaxnumf64(this, other)
 
 public fun vecOpsVecAddDouble(lhs: List<Double>, rhs: List<Double>, res: MutableList<Double>) {
     for (i in 0 until minOf(lhs.size, rhs.size, res.size)) {
@@ -207,32 +196,28 @@ public fun vecOpsVecDotBf16(lhs: ConstPtr, rhs: ConstPtr, res: MutPtr, len: Int)
     val res1 = res
     val resF32 = 0.0f
     vecDotBf16(lhs, rhs, resF32, len)
-    (ObjectSlotLayout<Bf16>()).writeNative(
-        (res1).rawAddress,
-        io.github.kotlinmania.half.bf16
-            .fromF32(resF32),
-    )
+    (UnresolvedTypeLayout<Bf16>()).writeNative((res1).rawAddress, io.github.kotlinmania.half.bf16.fromF32(resF32))
 }
 
-public fun UByte.min(other: UByte): UByte = UByte.min(this, other)
+public fun UByte.min(other: UByte): UByte = minOf(this, other)
 
-public fun UByte.max(other: UByte): UByte = UByte.max(this, other)
+public fun UByte.max(other: UByte): UByte = maxOf(this, other)
 
-public fun UInt.min(other: UInt): UInt = UInt.min(this, other)
+public fun UInt.min(other: UInt): UInt = minOf(this, other)
 
-public fun UInt.max(other: UInt): UInt = UInt.max(this, other)
+public fun UInt.max(other: UInt): UInt = maxOf(this, other)
 
-public fun Short.min(other: Short): Short = Short.min(this, other)
+public fun Short.min(other: Short): Short = minOf(this, other)
 
-public fun Short.max(other: Short): Short = Short.max(this, other)
+public fun Short.max(other: Short): Short = maxOf(this, other)
 
-public fun Int.min(other: Int): Int = Int.min(this, other)
+public fun Int.min(other: Int): Int = minOf(this, other)
 
-public fun Int.max(other: Int): Int = Int.max(this, other)
+public fun Int.max(other: Int): Int = maxOf(this, other)
 
-public fun Long.min(other: Long): Long = Long.min(this, other)
+public fun Long.min(other: Long): Long = minOf(this, other)
 
-public fun Long.max(other: Long): Long = Long.max(this, other)
+public fun Long.max(other: Long): Long = maxOf(this, other)
 
 public fun F8e4m3.min(other: F8e4m3): F8e4m3 = F8e4m3.min(this, other)
 

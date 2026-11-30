@@ -6,16 +6,25 @@ import io.github.kotlinmania.candle.cpubackend.Im2Col
 import io.github.kotlinmania.candle.cpubackend.MatMul
 import io.github.kotlinmania.candle.cpubackend.copyStridedSrc
 import io.github.kotlinmania.candle.cpubackend.utils.Map2
-import io.github.kotlinmania.candle.dims4
 import io.github.kotlinmania.candle.dtype.WithDType
+import io.github.kotlinmania.candle.error.Error
 import io.github.kotlinmania.candle.error.Result
 import io.github.kotlinmania.candle.layout.Layout
+import io.github.kotlinmania.candle.shape.dims4
 import io.github.kotlinmania.numtraits.Num
-import io.github.kotlinmania.rustlang.core.mem.ObjectSlotLayout
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.mem.UnresolvedTypeLayout
 import io.github.kotlinmania.rustlang.core.mem.mutPtrFromRustCast
+import io.github.kotlinmania.rustlang.core.num.divCeil
+import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
+import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.slice.asPtr
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
-internal class Conv2D(
-    internal var value: ParamsConv2D = ParamsConv2D(),
+public class Conv2D(
+    public var value: ParamsConv2D = ParamsConv2D(),
 ) : Map2 {
     public var field0: ParamsConv2D
         get() = value
@@ -23,7 +32,7 @@ internal class Conv2D(
             value = v
         }
 
-    public fun <T> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout): Result<List<T>> where T : WithDType, T : Num {
+    public override fun <T> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout): Result<List<T>> where T : WithDType<T>, T : Num {
         val p = this.value
         // Specialization: pick the best algorithm based on parameters.
         // 1x1 convolutions with stride=1, padding=0, dilation=1
@@ -62,20 +71,20 @@ public val DEFAULT_CONV2D_IMPL: Conv2dImpl = Conv2dImpl.TiledIm2Col
  * Fast kernel for 1x1 convolutions with stride=1, padding=0, dilation=1
  * These are just matrix multiplications: [cOut, cIn] @ [cIn, b*h*w] -> [cOut, b*h*w].
  */
-public fun <T> conv2d1x1(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>, kL: Layout): Result<List<T>> where T : WithDType, T : Num {
-    val inp1 = ((inp).slice(inpL.startOffset() until inp.size))
+public fun <T> conv2d1x1(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>, kL: Layout): Result<List<T>> where T : WithDType<T>, T : Num {
+    val inp1 = ((inp).subList(inpL.startOffset(), (inp).size))
     val inpStride = inpL.stride()
     val (inpS0, inpS1, inpS2, inpS3) = listOf(inpStride[0], inpStride[1], inpStride[2], inpStride[3])
-    val k1 = ((k).slice(kL.startOffset() until k.size))
+    val k1 = ((k).subList(kL.startOffset(), (k).size))
     val kStride = kL.stride()
     val (kS0, kS1) = Pair(kStride[0], kStride[1])
     val (outH, outW) = Pair(p.outH(), p.outW())
     val spatialSize = outH * outW
-    val dst = mutableListOf(T.zero(), p.bSize * p.cOut * spatialSize)
+    val dst = run { val repeatElem0 = zero(); MutableList(p.bSize * p.cOut * spatialSize) { repeatElem0 } }
     val kReshaped1: List<T> =
         if (kS0 == p.cIn && kS1 == 1) {
             // Already contiguous, use slice directly
-            ((k1).slice(0 until p.cOut * p.cIn))
+            ((k1).subList(0, p.cOut * p.cIn))
         } else {
             // Reshape kernel to [cOut, cIn]
             val kReshaped = ArrayList<T>(p.cOut * p.cIn)
@@ -89,44 +98,32 @@ public fun <T> conv2d1x1(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>
         }
     val kLayout = Layout.contiguous(Pair(p.cOut, p.cIn))
     // Process each batch
-    when (
-        val tryResult =
-            (0 until p.bSize).intoParIter().tryForEach(
-                closure@{ bIdx ->
-                    // Reshape input to [cIn, h*w] for this batch
-                    var inpReshaped = ArrayList(p.cIn * spatialSize)
-                    for (cInIdx in 0 until p.cIn) {
-                        for (hIdx in 0 until p.iH) {
-                            for (wIdx in 0 until p.iW) {
-                                val inpIdx = bIdx * inpS0 + cInIdx * inpS1 + hIdx * inpS2 + wIdx * inpS3
-                                inpReshaped.add(inp1[inpIdx])
-                            }
-                        }
-                    }
-                    val inpLayout = Layout.contiguous(Pair(p.cIn, spatialSize))
-                    // Perform matmul: [cOut, cIn] @ [cIn, spatialSize] -> [cOut, spatialSize]
-                    val matmul = MatMul(listOf(1, p.cOut, spatialSize, p.cIn))
-                    val result =
-                        when (val tryResult = matmul.f(kReshaped1, kLayout, inpReshaped, inpLayout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return@closure Result.Err(tryResult.error)
-                        }
-                    // Copy result to output
-                    val outOffset = bIdx * p.cOut * spatialSize
-                    for ((i, r) in result.iter().mapIndexed { index, item -> Pair(index, item) }) {
-                        run {
-                            val ptr = mutPtrFromRustCast(dst.asPtr().add(outOffset + i))
-                            (ObjectSlotLayout<T>()).writeNative((ptr).rawAddress, r)
-                        }
-                    }
-                    Result.Ok(Unit)
-                },
-            )
-    ) {
-        is Result.Ok<*> -> tryResult.value
-        is Result.Err<*> -> return Result.Err(tryResult.error)
-    }
-    return Result.Ok(dst)
+    when (val tryResult = (0 until p.bSize).intoParIter().tryForEach(closure1@{ bIdx ->
+        // Reshape input to [cIn, h*w] for this batch
+        var inpReshaped = ArrayList(p.cIn * spatialSize)
+        for (cInIdx in 0 until p.cIn) {
+            for (hIdx in 0 until p.iH) {
+                for (wIdx in 0 until p.iW) {
+                    val inpIdx = bIdx * inpS0 + cInIdx * inpS1 + hIdx * inpS2 + wIdx * inpS3
+                    inpReshaped.add(inp1[inpIdx])
+                }
+            }
+        }
+        val inpLayout = Layout.contiguous(Pair(p.cIn, spatialSize))
+        // Perform matmul: [cOut, cIn] @ [cIn, spatialSize] -> [cOut, spatialSize]
+        val matmul = MatMul(listOf(1, p.cOut, spatialSize, p.cIn))
+        val result = when (val tryResult = matmul.f(kReshaped1, kLayout, inpReshaped, inpLayout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return@closure1 RustResult.Err(tryResult.errValue()) }
+        // Copy result to output
+        val outOffset = bIdx * p.cOut * spatialSize
+        for ((i, r) in result.iter().mapIndexed { index, item -> Pair(index, item) }) {
+            run {
+                val ptr = mutPtrFromRustCast(dst.asPtr().add(outOffset + i))
+                (UnresolvedTypeLayout<T>()).writeNative((ptr).rawAddress, r)
+            }
+        }
+        RustResult.Ok<Unit, Error>(Unit)
+    })) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+    return RustResult.Ok<List<T>, Error>(dst)
 }
 
 /**
@@ -134,32 +131,24 @@ public fun <T> conv2d1x1(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>
  *
  * Similar to full im2col, but instead of materializing the full matrix, we process input/output in tiles, in parallel.
  */
-public fun <T> conv2dTiled(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>, kL: Layout): Result<List<T>> where T : WithDType, T : Num {
+public fun <T> conv2dTiled(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>, kL: Layout): Result<List<T>> where T : WithDType<T>, T : Num {
     // TILE_SIZE is number of output pixels (outH * outW) per tile.
     // Higher tile size can be faster due to better usage of gemm,
     // but lower tile sizes enable bigger parallelism across tiles.
     // This parameter is impactful and may be dynamic or even runtime tunable in the future.
     val TILE_SIZE: Int = 512
-    val inp1 = ((inp).slice(inpL.startOffset() until inp.size))
-    val (inpS0, inpS1, inpS2, inpS3) =
-        when (val tryResult = dims4(inpL.stride())) {
-            is Result.Ok<*> -> tryResult.value
-            is Result.Err<*> -> return Result.Err(tryResult.error)
-        }
-    val k1 = ((k).slice(kL.startOffset() until k.size))
-    val (kS0, kS1, kS2, kS3) =
-        when (val tryResult = dims4(kL.stride())) {
-            is Result.Ok<*> -> tryResult.value
-            is Result.Err<*> -> return Result.Err(tryResult.error)
-        }
+    val inp1 = ((inp).subList(inpL.startOffset(), (inp).size))
+    val (inpS0, inpS1, inpS2, inpS3) = when (val tryResult = dims4(inpL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+    val k1 = ((k).subList(kL.startOffset(), (k).size))
+    val (kS0, kS1, kS2, kS3) = when (val tryResult = dims4(kL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
     val (outH, outW) = Pair(p.outH(), p.outW())
     // Output shape: [bSize, cOut, outH, outW].
-    val dst = mutableListOf(T.zero(), p.bSize * p.cOut * outH * outW)
+    val dst = run { val repeatElem2 = zero(); MutableList(p.bSize * p.cOut * outH * outW) { repeatElem2 } }
     // Convert NCHW input to NHWC layout for tiled im2col.
     val contS0 = p.iH * p.iW * p.cIn
     val contS1 = p.iW * p.cIn
     val contS2 = p.cIn
-    val inpCont = mutableListOf(T.zero(), p.bSize * p.cIn * p.iH * p.iW)
+    val inpCont = run { val repeatElem3 = zero(); MutableList(p.bSize * p.cIn * p.iH * p.iW) { repeatElem3 } }
     for (bIdx in 0 until p.bSize) {
         for (hIdx in 0 until p.iH) {
             for (wIdx in 0 until p.iW) {
@@ -191,112 +180,92 @@ public fun <T> conv2dTiled(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<
     val kLayout = Layout.contiguous(Pair(p.cOut, kSize))
     val totalOutPixels = outH * outW
     // Process batches and tiles in parallel using rayon.
-    when (
-        val tryResult =
-            (0 until p.bSize).intoParIter().tryForEach({ bIdx1 ->
-                val inpOffset = bIdx1 * contS0
-                val outBatchOffset = bIdx1 * (p.cOut * outH * outW)
-                val numTiles = totalOutPixels.divCeil(TILE_SIZE)
-                (0 until numTiles).intoParIter().tryForEach(
-                    closure1@{ tileIdx ->
-                        // Determine actual tile size (may be smaller at the end) {
-                        val tileStart = tileIdx * TILE_SIZE
-                        val tileEnd = (tileStart + TILE_SIZE).min(totalOutPixels)
-                        val tileSize = tileEnd - tileStart
-                        // Precompute output coordinates.
-                        // Used in both im2col extraction and writing output.
-                        val outCoords: Vec = (tileStart until tileEnd).map({ idx -> Pair(idx / outW, idx % outW) }).collect()
-                        // Build im2col tile: [kSize, tileSize]
-                        // This represents the input patches needed for this tile of outputs
-                        var colTile = mutableListOf(T.zero(), kSize * tileSize)
-                        for ((tileIdx1, outY, outX) in outCoords.iter().mapIndexed { index, item -> Pair(index, item) }) {
-                            // Extract the im2col patch for this output position
-                            for (cIn in 0 until p.cIn) {
-                                var patchOffset = cIn
-                                for (kh1 in 0 until p.kH) {
-                                    val inY = (outY * p.stride + kh1 * p.dilation) - p.padding
-                                    if (inY < 0 || inY >= p.iH) {
-                                        // Padding: already zero
-                                        patchOffset += p.cIn * p.kW
-                                        continue
-                                    }
-                                    for (kw1 in 0 until p.kW) {
-                                        val inX = (outX * p.stride + kw1 * p.dilation) - p.padding
-                                        if (inX >= 0 && inX < p.iW) {
-                                            val inY1 = inY
-                                            val inX1 = inX
-                                            val inpIdx = inpOffset + inY1 * contS1 + inX1 * contS2 + cIn
-                                            val colIdx = patchOffset * tileSize + tileIdx1
-                                            colTile[colIdx] = inpCont[inpIdx]
-                                        }
-                                        // Move to next position (skip cIn channels)
-                                        patchOffset += p.cIn
-                                    }
-                                }
-                            }
+    when (val tryResult = (0 until p.bSize).intoParIter().tryForEach({ bIdx1 ->
+        val inpOffset = bIdx1 * contS0
+        val outBatchOffset = bIdx1 * (p.cOut * outH * outW)
+        val numTiles = totalOutPixels.divCeil(TILE_SIZE)
+        (0 until numTiles).intoParIter().tryForEach(closure4@{ tileIdx ->
+            // Determine actual tile size (may be smaller at the end) (
+            val tileStart = tileIdx * TILE_SIZE
+            val tileEnd = (tileStart + TILE_SIZE).min(totalOutPixels)
+            val tileSize = tileEnd - tileStart
+            // Precompute output coordinates.
+            // Used in both im2col extraction and writing output.
+            val outCoords: Vec = (tileStart until tileEnd).map({ idx -> Pair(idx / outW, idx % outW) }).collect()
+            // Build im2col tile: [kSize, tileSize]
+            // This represents the input patches needed for this tile of outputs
+            var colTile = run { val repeatElem5 = zero(); MutableList(kSize * tileSize) { repeatElem5 } }
+            for ((tileIdx1, outY, outX) in outCoords.iter().mapIndexed { index, item -> Pair(index, item) }) {
+                // Extract the im2col patch for this output position
+                for (cIn in 0 until p.cIn) {
+                    var patchOffset = cIn
+                    for (kh1 in 0 until p.kH) {
+                        val inY = (outY * p.stride + kh1 * p.dilation) - p.padding
+                        if (inY < 0 || inY >= p.iH) {
+                            // Padding: already zero
+                            patchOffset += p.cIn * p.kW
+                            continue
                         }
-                        // Now perform matmul: kCache [cOut, kSize] @ colTile [kSize, tileSize]
-                        val matmul = MatMul(listOf(1, p.cOut, tileSize, kSize))
-                        // Layouts for matmul
-                        // kFlat layout: [cOut, kSize] with stride [kSize, 1]
-                        // colTile layout: [kSize, tileSize] with stride [tileSize, 1]
-                        val colLayout = Layout.contiguous(Pair(kSize, tileSize))
-                        // Perform matmul
-                        val result =
-                            when (val tryResult = matmul.f(kFlat, kLayout, colTile, colLayout)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return@closure1 Result.Err(tryResult.error)
+                        for (kw1 in 0 until p.kW) {
+                            val inX = (outX * p.stride + kw1 * p.dilation) - p.padding
+                            if (inX >= 0 && inX < p.iW) {
+                                val inY1 = inY
+                                val inX1 = inX
+                                val inpIdx = inpOffset + inY1 * contS1 + inX1 * contS2 + cIn
+                                val colIdx = patchOffset * tileSize + tileIdx1
+                                colTile[colIdx] = inpCont[inpIdx]
                             }
-                        // Copy results to output: result is [cOut, tileSize]
-                        for ((tileIdx2, outY1, outX1) in outCoords.iter().mapIndexed { index, item -> Pair(index, item) }) {
-                            val dstBase = outBatchOffset + outY1 * outW + outX1
-                            for (cOutIdx in 0 until p.cOut) {
-                                val dstIdx1 = dstBase + cOutIdx * (outH * outW)
-                                val resultIdx = cOutIdx * tileSize + tileIdx2
-                                // SAFETY: Each batch processes a distinct region of the output buffer.
-                                // Within each batch, tiles process non-overlapping output positions.
-                                // Therefore, no two threads will write to the same dstIdx.
-                                run {
-                                    val ptr = mutPtrFromRustCast(dst.asPtr().add(dstIdx1))
-                                    (ObjectSlotLayout<T>()).writeNative((ptr).rawAddress, result[resultIdx])
-                                }
-                            }
+                            // Move to next position (skip cIn channels)
+                            patchOffset += p.cIn
                         }
-                        Result.Ok(Unit)
-                    },
-                )
-            })
-    ) {
-        is Result.Ok<*> -> tryResult.value
-        is Result.Err<*> -> return Result.Err(tryResult.error)
-    }
-    return Result.Ok(dst)
+                    }
+                }
+            }
+            // Now perform matmul: kCache [cOut, kSize] @ colTile [kSize, tileSize]
+            val matmul = MatMul(listOf(1, p.cOut, tileSize, kSize))
+            // Layouts for matmul
+            // kFlat layout: [cOut, kSize] with stride [kSize, 1]
+            // colTile layout: [kSize, tileSize] with stride [tileSize, 1]
+            val colLayout = Layout.contiguous(Pair(kSize, tileSize))
+            // Perform matmul
+            val result = when (val tryResult = matmul.f(kFlat, kLayout, colTile, colLayout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return@closure4 RustResult.Err(tryResult.errValue()) }
+            // Copy results to output: result is [cOut, tileSize]
+            for ((tileIdx2, outY1, outX1) in outCoords.iter().mapIndexed { index, item -> Pair(index, item) }) {
+                val dstBase = outBatchOffset + outY1 * outW + outX1
+                for (cOutIdx in 0 until p.cOut) {
+                    val dstIdx1 = dstBase + cOutIdx * (outH * outW)
+                    val resultIdx = cOutIdx * tileSize + tileIdx2
+                    // SAFETY: Each batch processes a distinct region of the output buffer.
+                    // Within each batch, tiles process non-overlapping output positions.
+                    // Therefore, no two threads will write to the same dstIdx.
+                    run {
+                        val ptr = mutPtrFromRustCast(dst.asPtr().add(dstIdx1))
+                        (UnresolvedTypeLayout<T>()).writeNative((ptr).rawAddress, result[resultIdx])
+                    }
+                }
+            }
+            RustResult.Ok<Unit, Error>(Unit)
+        })
+    })) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+    return RustResult.Ok<List<T>, Error>(dst)
 }
 
 /**
  * General direct convolution impl. Decently fast for small inputs and kernels, but loses to full/tiled gemm.
  */
-public fun <T> conv2dDirect(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: (Any?) -> Any?, vecDotTFn: (Any?) -> Any?): Result<List<T>> where T : WithDType, T : Num {
-    val inp1 = ((inp).slice(inpL.startOffset() until inp.size))
-    val (inpS0, inpS1, inpS2, inpS3) =
-        when (val tryResult = dims4(inpL.stride())) {
-            is Result.Ok<*> -> tryResult.value
-            is Result.Err<*> -> return Result.Err(tryResult.error)
-        }
-    val k1 = ((k).slice(kL.startOffset() until k.size))
-    val (kS0, kS1, kS2, kS3) =
-        when (val tryResult = dims4(kL.stride())) {
-            is Result.Ok<*> -> tryResult.value
-            is Result.Err<*> -> return Result.Err(tryResult.error)
-        }
+public fun <T> conv2dDirect(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: () -> T, vecDotTFn: (ConstPtr, ConstPtr, MutPtr, Int) -> Unit): Result<List<T>> where T : WithDType<T>, T : Num {
+    val inp1 = ((inp).subList(inpL.startOffset(), (inp).size))
+    val (inpS0, inpS1, inpS2, inpS3) = when (val tryResult = dims4(inpL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+    val k1 = ((k).subList(kL.startOffset(), (k).size))
+    val (kS0, kS1, kS2, kS3) = when (val tryResult = dims4(kL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
     val (outH, outW) = Pair(p.outH(), p.outW())
     // Output shape: [bSize, cOut, outH, outW].
-    val dst = mutableListOf(zeroTFn(), p.bSize * p.cOut * outH * outW)
+    val dst = run { val repeatElem6 = zeroTFn(); MutableList(p.bSize * p.cOut * outH * outW) { repeatElem6 } }
     // Convert NCHW input to NHWC layout for direct convolution.
     val contS0 = p.iH * p.iW * p.cIn
     val contS1 = p.iW * p.cIn
     val contS2 = p.cIn
-    val inpCont = mutableListOf(zeroTFn(), p.bSize * p.cIn * p.iH * p.iW)
+    val inpCont = run { val repeatElem7 = zeroTFn(); MutableList(p.bSize * p.cIn * p.iH * p.iW) { repeatElem7 } }
     for (bIdx in 0 until p.bSize) {
         for (hIdx in 0 until p.iH) {
             for (wIdx in 0 until p.iW) {
@@ -310,25 +279,21 @@ public fun <T> conv2dDirect(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List
     }
     val inpContLen = inpCont.size
     val kCache: List<List<T>> =
-        (0 until p.cOut)
-            .map({ dstCIdx ->
-                (0 until p.kH * p.kW)
-                    .flatMap({ kwKh ->
-                        val offsetH = kwKh / p.kW
-                        val offsetW = kwKh % p.kW
-                        (0 until p.cIn).map({ cInIdx ->
-                            k1[dstCIdx * kS0 + cInIdx * kS1 + offsetH * kS2 + offsetW * kS3]
-                        })
-                    })
-                    .collect()
-            })
-            .toMutableList()
+        (0 until p.cOut).map({ dstCIdx ->
+            (0 until p.kH * p.kW).flatMap({ kwKh ->
+                val offsetH = kwKh / p.kW
+                val offsetW = kwKh % p.kW
+                (0 until p.cIn).map({ cInIdx ->
+                    k1[dstCIdx * kS0 + cInIdx * kS1 + offsetH * kS2 + offsetW * kS3]
+                })
+            }).collect()
+        }).toMutableList()
     for (bIdx1 in 0 until p.bSize) {
         for (offsetH in 0 until p.kH) {
             for (offsetW in 0 until p.kW) {
                 val kOffset = offsetH * p.kW + offsetW
                 (0 until p.cOut).intoParIter().forEach({ dstCIdx ->
-                    val kCont = ((kCache[dstCIdx]).slice(kOffset * p.cIn until (kOffset + 1) * p.cIn))
+                    val kCont = ((kCache[dstCIdx]).subList(kOffset * p.cIn, (kOffset + 1) * p.cIn))
                     val baseDstIdx = dstCIdx * outW * outH
                     val batchDstIdx = baseDstIdx + bIdx1 * p.cOut * outH * outW
                     val batchSrcIdx = bIdx1 * contS0
@@ -349,17 +314,12 @@ public fun <T> conv2dDirect(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List
                             val dstIdx1 = hDstIdx + dstW
                             val inpIdx1 = hSrcIdx + srcW1 * contS2
                             val inpIdx2 = (inpIdx1 + p.cIn).min(inpContLen)
-                            val inpCont1 = ((inpCont).slice(inpIdx1 until inpIdx2))
+                            val inpCont1 = ((inpCont).subList(inpIdx1, inpIdx2))
                             val d = zeroTFn()
                             run {
                                 vecDotTFn(inpCont1.asPtr(), kCont.asPtr(), d, p.cIn)
                                 val ptr = mutPtrFromRustCast(dst.asPtr().add(dstIdx1))
-                                (ptr).let { targetPtr ->
-                                    val targetLayout = ObjectSlotLayout<T>()
-                                    var currentValue = targetLayout.readNative(targetPtr.rawAddress)
-                                    currentValue += (d)
-                                    targetLayout.writeNative(targetPtr.rawAddress, currentValue)
-                                }
+                                (ptr).let { targetPtr -> val targetLayout = UnresolvedTypeLayout<T>(); var currentValue = targetLayout.readNative(targetPtr.rawAddress); currentValue += (d); targetLayout.writeNative(targetPtr.rawAddress, currentValue) }
                             }
                         }
                     }
@@ -367,10 +327,10 @@ public fun <T> conv2dDirect(p: ParamsConv2D, inp: List<T>, inpL: Layout, k: List
             }
         }
     }
-    return Result.Ok(dst)
+    return RustResult.Ok<List<T>, Error>(dst)
 }
 
-public fun <T : WithDType> allocUninitVec(size: Int): List<T> {
+public fun <T : WithDType<T>> allocUninitVec(size: Int): List<T> {
     val v = ArrayList<T>(size)
     v.setLen(size)
     return v
@@ -381,13 +341,9 @@ public fun <T : WithDType> allocUninitVec(size: Int): List<T> {
  *
  * For large inputs im2col and copyStridedSrc for output gets expensive.
  */
-public fun <T> conv2dIm2colGemm(p: ParamsConv2D, inp: List<T>, inpL: Layout, kernel: List<T>, kernelL: Layout): Result<List<T>> where T : WithDType, T : Num {
+public fun <T> conv2dIm2colGemm(p: ParamsConv2D, inp: List<T>, inpL: Layout, kernel: List<T>, kernelL: Layout): Result<List<T>> where T : WithDType<T>, T : Num {
     val op = Im2Col(hK = p.kH, wK = p.kW, padding = p.padding, stride = p.stride, dilation = p.dilation)
-    val col =
-        when (val tryResult = op.f(inp, inpL)) {
-            is Result.Ok<*> -> tryResult.value
-            is Result.Err<*> -> return Result.Err(tryResult.error)
-        }
+    val col = when (val tryResult = op.f(inp, inpL)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
     val b = p.bSize
     val n = p.cOut
     val (hOut, wOut) = Pair(p.outH(), p.outW())
@@ -396,54 +352,18 @@ public fun <T> conv2dIm2colGemm(p: ParamsConv2D, inp: List<T>, inpL: Layout, ker
     val colL = Layout.contiguous(Triple(b, m, k))
     val res: List<T> =
         if (kernelL.isContiguous()) {
-            val kernelL1 =
-                when (
-                    val tryResult =
-                        when (val tryResult = Layout.contiguousWithOffset(Triple(1, n, k), kernelL.startOffset()).transpose(1, 2)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }.broadcastAs(Triple(b, k, n))
-                ) {
-                    is Result.Ok<*> -> tryResult.value
-                    is Result.Err<*> -> return Result.Err(tryResult.error)
-                }
-            when (val tryResult = MatMul(listOf(b, m, n, k)).f(col, colL, kernel, kernelL1)) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+            val kernelL1 = when (val tryResult = when (val tryResult = Layout.contiguousWithOffset(Triple(1, n, k), kernelL.startOffset()).transpose(1, 2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }.broadcastAs(Triple(b, k, n))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+            when (val tryResult = MatMul(listOf(b, m, n, k)).f(col, colL, kernel, kernelL1)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         } else {
             // copy_strided_src_ materializes the kernel into kernelC starting at index 0, so the
             // matmul layout must use offset 0, not the original (strided) kernel's start offset.
             val kernelC = allocUninitVec(kernelL.shape().elemCount())
             copyStridedSrc(kernel, kernelC, 0, kernelL)
-            val kernelL2 =
-                when (
-                    val tryResult =
-                        when (val tryResult = Layout.contiguousWithOffset(Triple(1, n, k), 0).transpose(1, 2)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }.broadcastAs(Triple(b, k, n))
-                ) {
-                    is Result.Ok<*> -> tryResult.value
-                    is Result.Err<*> -> return Result.Err(tryResult.error)
-                }
-            when (val tryResult = MatMul(listOf(b, m, n, k)).f(col, colL, kernelC, kernelL2)) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+            val kernelL2 = when (val tryResult = when (val tryResult = Layout.contiguousWithOffset(Triple(1, n, k), 0).transpose(1, 2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }.broadcastAs(Triple(b, k, n))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+            when (val tryResult = MatMul(listOf(b, m, n, k)).f(col, colL, kernelC, kernelL2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         }
-    val resL =
-        when (
-            val tryResult =
-                when (val tryResult = Layout.contiguous(listOf(b, hOut, wOut, p.cOut)).transpose(1, 2)) {
-                    is Result.Ok<*> -> tryResult.value
-                    is Result.Err<*> -> return Result.Err(tryResult.error)
-                }.transpose(1, 3)
-        ) {
-            is Result.Ok<*> -> tryResult.value
-            is Result.Err<*> -> return Result.Err(tryResult.error)
-        }
+    val resL = when (val tryResult = when (val tryResult = Layout.contiguous(listOf(b, hOut, wOut, p.cOut)).transpose(1, 2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }.transpose(1, 3)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
     val resT = allocUninitVec(resL.shape().elemCount())
     copyStridedSrc(res, resT, 0, resL)
-    return Result.Ok(resT)
+    return RustResult.Ok<List<T>, Error>(resT)
 }

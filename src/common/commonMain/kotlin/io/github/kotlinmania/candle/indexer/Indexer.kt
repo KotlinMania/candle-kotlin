@@ -1,12 +1,16 @@
 // port-lint: source indexer.rs
 package io.github.kotlinmania.candle.indexer
 
-import io.github.kotlinmania.candle.cpu.Cpu
-import io.github.kotlinmania.candle.cpubackend.utils.C
+import io.github.kotlinmania.candle.device.Device
 import io.github.kotlinmania.candle.error.Error
-import io.github.kotlinmania.candle.error.bail
-import io.github.kotlinmania.candle.shape.D
 import io.github.kotlinmania.candle.tensor.Tensor
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.mem.component6
+import io.github.kotlinmania.rustlang.core.mem.component7
+import io.github.kotlinmania.rustlang.core.num.saturatingSub
+import io.github.kotlinmania.rustlang.core.ops.range.Bound
+import io.github.kotlinmania.rustlang.core.ops.range.Bound.*
+import io.github.kotlinmania.rustlang.core.ops.range.RangeBounds
 import io.github.kotlinmania.rustlang.core.result.Result
 
 /**
@@ -29,84 +33,57 @@ public fun Tensor.index(indexers: List<TensorIndexer>): Result<Tensor, Error> {
     val dims = this.shape().dims()
     var currentDim = 0
     for ((i, indexer) in indexers.mapIndexed { index, item -> Pair(index, item) }) {
-        x =
-            when (indexer) {
-                is TensorIndexer.Select -> {
-                    val (n) = indexer
-                    when (
-                        val tryResult =
-                            when (val tryResult = x.narrow(currentDim, n, 1)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            }.squeeze(currentDim)
-                    ) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
-                }
-                is TensorIndexer.Narrow -> {
-                    val (leftBound, rightBound) = indexer
-                    val start =
-                        when (leftBound) {
-                            is Bound.Included -> {
-                                val (n1) = leftBound
-                                n1
-                            }
-                            is Bound.Excluded -> {
-                                val (n2) = leftBound
-                                n2 + 1
-                            }
-                            Bound.Unbounded -> 0
-                        }
-                    val stop =
-                        when (rightBound) {
-                            is Bound.Included -> {
-                                val (n3) = rightBound
-                                n3 + 1
-                            }
-                            is Bound.Excluded -> {
-                                val (n4) = rightBound
-                                n4
-                            }
-                            Bound.Unbounded -> dims[i]
-                        }
-                    val out =
-                        when (val tryResult = x.narrow(currentDim, start, stop.saturatingSub(start))) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }
-                    currentDim += 1
-                    out
-                }
-                is TensorIndexer.IndexSelect -> {
-                    val (indexes) = indexer
-                    if (indexes.rank() != 1) {
-                        bail("multi-dimensional tensor indexing is not supported")
-                    }
-                    val out1 =
-                        when (
-                            val tryResult =
-                                x.indexSelect(
-                                    when (val tryResult = indexes.toDevice(x.device())) {
-                                        is Result.Ok<*> -> tryResult.value
-                                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                                    },
-                                    currentDim,
-                                )
-                        ) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }
-                    currentDim += 1
-                    out1
-                }
-                is TensorIndexer.Err -> {
-                    val (e) = indexer
-                    bail("indexing error {e:?}")
-                }
+        x = when (indexer) {
+            is TensorIndexer.Select -> {
+                val (n) = indexer
+                when (val tryResult = when (val tryResult = x.narrow(currentDim, n, 1)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Tensor, Error>(tryResult.errValue()) }.squeeze(currentDim)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Tensor, Error>(tryResult.errValue()) }
             }
+            is TensorIndexer.Narrow -> {
+                val (leftBound, rightBound) = indexer
+                val start =
+                    when (leftBound) {
+                        is Bound.Included<*> -> {
+                            val (n1) = leftBound
+                            n1
+                        }
+                        is Bound.Excluded<*> -> {
+                            val (n2) = leftBound
+                            n2 + 1
+                        }
+                        Bound.Unbounded -> 0
+                    }
+                val stop =
+                    when (rightBound) {
+                        is Bound.Included<*> -> {
+                            val (n3) = rightBound
+                            n3 + 1
+                        }
+                        is Bound.Excluded<*> -> {
+                            val (n4) = rightBound
+                            n4
+                        }
+                        Bound.Unbounded -> dims[i]
+                    }
+                val out = when (val tryResult = x.narrow(currentDim, start, stop.saturatingSub(start))) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Tensor, Error>(tryResult.errValue()) }
+                currentDim += 1
+                out
+            }
+            is TensorIndexer.IndexSelect -> {
+                val (indexes) = indexer
+                if (indexes.rank() != 1) {
+                    return Result.Err<Tensor, Error>(Error.Msg("multi-dimensional tensor indexing is not supported".into()).bt())
+                }
+                val out1 = when (val tryResult = x.indexSelect(when (val tryResult = indexes.toDevice(x.device())) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Tensor, Error>(tryResult.errValue()) }, currentDim)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Tensor, Error>(tryResult.errValue()) }
+                currentDim += 1
+                out1
+            }
+            is TensorIndexer.Err -> {
+                val (e) = indexer
+                return Result.Err<Tensor, Error>(Error.Msg("indexing error $e".into()).bt())
+            }
+        }
     }
-    return Result.Ok(x)
+    return Result.Ok<Tensor, Error>(x)
 }
 
 /**
@@ -116,17 +93,11 @@ public sealed class TensorIndexer {
     /**
      * This selects the elements for which an index has some specific value.
      */
-    public data class Select(
-        public var value: Int,
-    ) : TensorIndexer()
-
+    public data class Select(public var value: Int) : TensorIndexer()
     /**
      * This is a regular slice, purely indexing a chunk of the tensor
      */
-    public class Narrow internal constructor(
-        field0CtorArg: Bound<Int>,
-        field1CtorArg: Bound<Int>,
-    ) : TensorIndexer() {
+    public class Narrow internal constructor(field0CtorArg: Bound<Int>, field1CtorArg: Bound<Int>) : TensorIndexer() {
         public var field0: Bound<Int> = field0CtorArg
             internal set
         public var field1: Bound<Int> = field1CtorArg
@@ -156,92 +127,80 @@ public sealed class TensorIndexer {
             public operator fun invoke(
                 field0: Bound<Int>,
                 field1: Bound<Int>,
-            ): Narrow =
-                Narrow(
-                    field0CtorArg = field0,
-                    field1CtorArg = field1,
-                )
+            ): Narrow = Narrow(
+                field0CtorArg = field0,
+                field1CtorArg = field1,
+            )
         }
     }
-
     /**
      * Indexing via a 1d tensor
      */
-    public data class IndexSelect(
-        public var value: Tensor,
-    ) : TensorIndexer()
-    public data class Err(
-        public var value: Error,
-    ) : TensorIndexer()
+    public data class IndexSelect(public var value: Tensor) : TensorIndexer()
+    public data class Err(public var value: Error) : TensorIndexer()
 
     public companion object {
-        public fun from(index: ULong): TensorIndexer = TensorIndexer.Select(index)
+        public fun from(index: Int): TensorIndexer = TensorIndexer.Select(index)
 
         public fun from(index: List<UInt>): TensorIndexer =
             run {
-                val matchVal = Tensor.new(index, Cpu)
-                when (matchVal) {
-                    is Result.Ok<*> -> {
-                        val tensor = matchVal.value
-                        TensorIndexer.IndexSelect(tensor)
-                    }
-                    is Result.Err<*> -> {
-                        val e = matchVal.error
-                        TensorIndexer.Err(e)
-                    }
-                }
+                val matchVal = Tensor.new(index, Device.Cpu)
+                when (matchVal) { is Result.Ok<*, *> -> {
+                    val tensor = matchVal.okValue()
+                    TensorIndexer.IndexSelect(tensor)
+                }; is Result.Err<*, *> -> {
+                    val e = matchVal.errValue()
+                    TensorIndexer.Err(e)
+                } }
             }
 
         public fun fromVecUInt(index: List<UInt>): TensorIndexer {
             val len = index.size
             return run {
-                val matchVal = Tensor.fromVec(index, len, Cpu)
-                when (matchVal) {
-                    is Result.Ok<*> -> {
-                        val tensor = matchVal.value
-                        TensorIndexer.IndexSelect(tensor)
-                    }
-                    is Result.Err<*> -> {
-                        val e = matchVal.error
-                        TensorIndexer.Err(e)
-                    }
-                }
+                val matchVal = Tensor.fromVec(index, len, Device.Cpu)
+                when (matchVal) { is Result.Ok<*, *> -> {
+                    val tensor = matchVal.okValue()
+                    TensorIndexer.IndexSelect(tensor)
+                }; is Result.Err<*, *> -> {
+                    val e = matchVal.errValue()
+                    TensorIndexer.Err(e)
+                } }
             }
         }
 
         public fun from(tensor: Tensor): TensorIndexer = TensorIndexer.IndexSelect(tensor.clone())
-
-        public fun <T : RB> from(range: T): TensorIndexer {
-            val start =
-                when (val matchVal = range.startBound()) {
-                    is Included -> {
-                        val (idx) = matchVal
-                        Included(idx)
-                    }
-                    is Excluded -> {
-                        val (idx1) = matchVal
-                        Excluded(idx1)
-                    }
-                    Unbounded -> Unbounded
-                }
-            val end =
-                when (val matchVal1 = range.endBound()) {
-                    is Included -> {
-                        val (idx2) = matchVal1
-                        Included(idx2)
-                    }
-                    is Excluded -> {
-                        val (idx3) = matchVal1
-                        Excluded(idx3)
-                    }
-                    Unbounded -> Unbounded
-                }
-            return TensorIndexer.Narrow(start, end)
-        }
     }
 }
 
 public interface RB : RangeBounds<Int>
+
+public fun <T : RB> fromTensorIndexer(range: T): TensorIndexer {
+    val start =
+        when (val matchVal = range.startBound()) {
+            is Included<*> -> {
+                val (idx) = matchVal
+                Included(idx)
+            }
+            is Excluded<*> -> {
+                val (idx1) = matchVal
+                Excluded(idx1)
+            }
+            Unbounded -> Unbounded
+        }
+    val end =
+        when (val matchVal1 = range.endBound()) {
+            is Included<*> -> {
+                val (idx2) = matchVal1
+                Included(idx2)
+            }
+            is Excluded<*> -> {
+                val (idx3) = matchVal1
+                Excluded(idx3)
+            }
+            Unbounded -> Unbounded
+        }
+    return TensorIndexer.Narrow(start, end)
+}
 
 /**
  * Trait used to implement multiple signatures for ease of use of the slicing
@@ -295,7 +254,10 @@ public fun Tensor.i(index: TensorIndexer): Result<Tensor, Error> = this.index(li
  * check(d.toVec2<Float>().getOrElse { return Result.failure(it) } == listOf(listOf(2.0, 3.0), listOf(4.0, 5.0)))
  * ```
  */
-public fun Tensor.iA(tupleArg0: TensorIndexer): Result<Tensor, Error> = this.index(listOf(a.into()))
+public fun Tensor.iA(tupleArg0: TensorIndexer): Result<Tensor, Error> {
+    val a = tupleArg0
+    return this.index(listOf(a.into()))
+}
 
 /**
  * ```kotlin
@@ -315,29 +277,47 @@ public fun Tensor.iA(tupleArg0: TensorIndexer): Result<Tensor, Error> = this.ind
  * check(d.toVec2<Float>().getOrElse { return Result.failure(it) } == listOf(listOf(6.0, 7.0, 8.0)))
  * ```
  */
-public fun Tensor.i(tupleArg0: Pair<TensorIndexer, TensorIndexer>): Result<Tensor, Error> = this.index(listOf(a.into(), b.into()))
+public fun Tensor.i(tupleArg0: Pair<TensorIndexer, TensorIndexer>): Result<Tensor, Error> {
+    val (a, b) = tupleArg0
+    return this.index(listOf(a.into(), b.into()))
+}
 
 /**
  * see [TensorIndex#method.i]
  */
-public fun Tensor.i(tupleArg0: Triple<TensorIndexer, TensorIndexer, TensorIndexer>): Result<Tensor, Error> = this.index(listOf(A.into(), B.into(), C.into()))
+public fun Tensor.i(tupleArg0: Triple<TensorIndexer, TensorIndexer, TensorIndexer>): Result<Tensor, Error> {
+    val (A, B, C) = tupleArg0
+    return this.index(listOf(A.into(), B.into(), C.into()))
+}
 
 /**
  * see [TensorIndex#method.i]
  */
-public fun Tensor.i(tupleArg0: List<Any?>): Result<Tensor, Error> = this.index(listOf(A.into(), B.into(), C.into(), D.into()))
+public fun Tensor.i(tupleArg0: List<Any?>): Result<Tensor, Error> {
+    val (A, B, C, D) = tupleArg0
+    return this.index(listOf(A.into(), B.into(), C.into(), D.into()))
+}
 
 /**
  * see [TensorIndex#method.i]
  */
-public fun Tensor.iABCDE(tupleArg0: List<Any?>): Result<Tensor, Error> = this.index(listOf(A.into(), B.into(), C.into(), D.into(), E.into()))
+public fun Tensor.iABCDE(tupleArg0: List<Any?>): Result<Tensor, Error> {
+    val (A, B, C, D, E) = tupleArg0
+    return this.index(listOf(A.into(), B.into(), C.into(), D.into(), E.into()))
+}
 
 /**
  * see [TensorIndex#method.i]
  */
-public fun Tensor.iABCDEF(tupleArg0: List<Any?>): Result<Tensor, Error> = this.index(listOf(A.into(), B.into(), C.into(), D.into(), E.into(), F.into()))
+public fun Tensor.iABCDEF(tupleArg0: List<Any?>): Result<Tensor, Error> {
+    val (A, B, C, D, E, F) = tupleArg0
+    return this.index(listOf(A.into(), B.into(), C.into(), D.into(), E.into(), F.into()))
+}
 
 /**
  * see [TensorIndex#method.i]
  */
-public fun Tensor.iABCDEFG(tupleArg0: List<Any?>): Result<Tensor, Error> = this.index(listOf(A.into(), B.into(), C.into(), D.into(), E.into(), F.into(), G.into()))
+public fun Tensor.iABCDEFG(tupleArg0: List<Any?>): Result<Tensor, Error> {
+    val (A, B, C, D, E, F, G) = tupleArg0
+    return this.index(listOf(A.into(), B.into(), C.into(), D.into(), E.into(), F.into(), G.into()))
+}

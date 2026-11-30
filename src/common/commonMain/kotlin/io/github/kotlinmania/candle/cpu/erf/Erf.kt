@@ -1,10 +1,12 @@
 // port-lint: source cpu/erf.rs
 package io.github.kotlinmania.candle.cpu.erf
 
-import io.github.kotlinmania.libm.Erf
-import io.github.kotlinmania.libm.erfc
-import io.github.kotlinmania.libm.erfcf
-import io.github.kotlinmania.libm.erff
+import io.github.kotlinmania.libm.math.erf.erf
+import io.github.kotlinmania.libm.math.erf.erfc
+import io.github.kotlinmania.libm.math.erff.erfcf
+import io.github.kotlinmania.libm.math.erff.erff
+import io.github.kotlinmania.rustlang.core.intrinsics.kmLogf64
+import io.github.kotlinmania.rustlang.core.intrinsics.kmSqrtf64
 
 // Provides the [error](https://en.wikipedia.org/wiki/ErrorFunction) and
 // related functions
@@ -25,18 +27,14 @@ public fun polynomial(z: Double, coeff: List<Double>): Double =
         coeff.isEmpty() -> 0.0
         else -> {
             val sum = coeff[coeff.size - 1]
-            coeff
-                .iter()
-                .rev()
-                .skip(1)
-                .fold(sum, { sum1, c -> c + z * sum1 })
+            coeff.iter().rev().skip(1).fold(sum, { sum1, c -> c + z * sum1 })
         }
     }
 
 /**
  * `erf` calculates the error function at `x`.
  */
-public fun erfF64(x: Double): Double = Erf(x)
+public fun erfF64(x: Double): Double = erf(x)
 
 public fun erfF32(x: Float): Float = erff(x)
 
@@ -48,9 +46,9 @@ public fun erfInv(x: Double): Double =
     if (x == 0.0) {
         0.0
     } else if (x >= 1.0) {
-        Double.INFINITY
+        Double.POSITIVE_INFINITY
     } else if (x <= -1.0) {
-        Double.NEG_INFINITY
+        Double.NEGATIVE_INFINITY
     } else if (x < 0.0) {
         erfInvImpl(-x, 1.0 + x, -1.0)
     } else {
@@ -71,9 +69,9 @@ public fun erfcF32(x: Float): Float = erfcf(x)
  */
 public fun erfcInv(x: Double): Double =
     if (x <= 0.0) {
-        Double.INFINITY
+        Double.POSITIVE_INFINITY
     } else if (x >= 2.0) {
-        Double.NEG_INFINITY
+        Double.NEGATIVE_INFINITY
     } else if (x > 1.0) {
         erfInvImpl(-1.0 + x, 2.0 - x, -1.0)
     } else {
@@ -180,12 +178,12 @@ public fun erfInvImpl(p: Double, q: Double, s: Double): Double {
             g * y + g * r
         } else if (q >= 0.25) {
             val y1 = 2.249481201171875
-            val g1 = (-2.0 * q.ln()).sqrt()
+            val g1 = kmSqrtf64((-2.0 * kmLogf64(q)))
             val xs = q - 0.25
             val r1 = polynomial(xs, ERF_INV_IMPL_BN) / polynomial(xs, ERF_INV_IMPL_BD)
             g1 / (y1 + r1)
         } else {
-            val x = (-q.ln()).sqrt()
+            val x = kmSqrtf64((-kmLogf64(q)))
             if (x < 3.0) {
                 val y2 = 0.807220458984375
                 val xs1 = x - 1.125

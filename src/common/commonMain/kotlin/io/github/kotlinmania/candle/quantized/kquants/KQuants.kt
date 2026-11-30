@@ -8,8 +8,8 @@ import io.github.kotlinmania.candle.cpu.features.get
 import io.github.kotlinmania.candle.cpu.vecDotBf16
 import io.github.kotlinmania.candle.cpu.vecDotF16
 import io.github.kotlinmania.candle.cpu.vecDotF32
+import io.github.kotlinmania.candle.error.Error
 import io.github.kotlinmania.candle.error.Result
-import io.github.kotlinmania.candle.error.bail
 import io.github.kotlinmania.candle.quantized.GgmlDType
 import io.github.kotlinmania.candle.quantized.avx.vecDotQ2kQ8k
 import io.github.kotlinmania.candle.quantized.avx.vecDotQ3kQ8k
@@ -39,15 +39,45 @@ import io.github.kotlinmania.candle.utils.barrierPool
 import io.github.kotlinmania.half.Bf16
 import io.github.kotlinmania.half.F16
 import io.github.kotlinmania.rustlang.core.cell.RefCell
+import io.github.kotlinmania.rustlang.core.cmp.clamp
+import io.github.kotlinmania.rustlang.core.cmp.max
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.intrinsics.kmFabsf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmMaxnumf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmMinnumf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmRoundf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmSqrtf32
 import io.github.kotlinmania.rustlang.core.mem.AddressableArrayLocal
-import io.github.kotlinmania.rustlang.core.mem.FixedArrayTypeLayout
-import io.github.kotlinmania.rustlang.core.mem.MaybeUninit
-import io.github.kotlinmania.rustlang.core.mem.ObjectSlotLayout
+import io.github.kotlinmania.rustlang.core.mem.PrimitiveArrayLayouts
 import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
 import io.github.kotlinmania.rustlang.core.mem.TypeLayout
+import io.github.kotlinmania.rustlang.core.mem.UnresolvedTypeLayout
+import io.github.kotlinmania.rustlang.core.mem.alignUpBytes
+import io.github.kotlinmania.rustlang.core.mem.linearMutSliceView
+import io.github.kotlinmania.rustlang.core.mem.linearSliceView
+import io.github.kotlinmania.rustlang.core.mem.maybeuninit.MaybeUninit
 import io.github.kotlinmania.rustlang.core.mem.mutPtrFromRustCast
+import io.github.kotlinmania.rustlang.core.mem.sizeOf
+import io.github.kotlinmania.rustlang.core.num.divCeil
+import io.github.kotlinmania.rustlang.core.num.isMultipleOf
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.add
+import io.github.kotlinmania.rustlang.core.ptr.constptr.len
+import io.github.kotlinmania.rustlang.core.ptr.copyNonoverlapping
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.len
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.writeBytes
+import io.github.kotlinmania.rustlang.core.ptr.writeBytes
+import io.github.kotlinmania.rustlang.core.slice.asMutPtr
+import io.github.kotlinmania.rustlang.core.slice.asPtr
+import io.github.kotlinmania.rustlang.core.slice.chunks
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
+import kotlin.experimental.and
+import kotlin.experimental.inv
+import kotlin.experimental.or
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 public fun hasAvx2Fma(): Boolean {
     val features = get()
@@ -79,7 +109,7 @@ public interface GgmlType<T, VecDotType> {
     public val DIRECT_COPY: Boolean
         get() = false
 
-    public fun zeros(): T = MaybeUninit.zeroed(ObjectSlotLayout<T>()).assumeInit()
+    public fun zeros(): T = MaybeUninit.zeroed(UnresolvedTypeLayout<T>()).assumeInit()
 
     public fun toFloat(xs: List<T>, ys: MutableList<Float>)
 
@@ -101,15 +131,15 @@ public interface GgmlType<T, VecDotType> {
      * Two dot products sharing one LHS load: returns (dot(xs0,ys), dot(xs1,ys)).
      * Can be overriden with optimized kernel
      */
-    public fun vecDot2(n: Int, xs0: List<T>, xs1: List<T>, ys: List<VecDotType>): Pair<Float, Float> = Pair(T.vecDot(n, xs0, ys), T.vecDot(n, xs1, ys))
+    public fun vecDot2(n: Int, xs0: List<T>, xs1: List<T>, ys: List<VecDotType>): Pair<Float, Float> = Pair(this.vecDot(n, xs0, ys), this.vecDot(n, xs1, ys))
 
     /**
      * Four dot products sharing one LHS load: returns (dot(xs0,ys),..dot(xs3,ys)).
      * Can be overriden with optimized kernel
      */
     public fun vecDot4(n: Int, xs0: List<T>, xs1: List<T>, xs2: List<T>, xs3: List<T>, ys: List<VecDotType>): List<Any?> {
-        val (d0, d1) = T.vecDot2(n, xs0, xs1, ys)
-        val (d2, d3) = T.vecDot2(n, xs2, xs3, ys)
+        val (d0, d1) = this.vecDot2(n, xs0, xs1, ys)
+        val (d2, d3) = this.vecDot2(n, xs2, xs3, ys)
         return listOf(d0, d1, d2, d3)
     }
 
@@ -120,11 +150,37 @@ public interface GgmlType<T, VecDotType> {
 }
 
 public class BlockQ40(
-    internal var d: F16 = F16(),
-    internal var qs: UByteArray = UByteArray(QK4_0 / 2),
+    public var d: F16 = F16(),
+    public var qs: UByteArray = UByteArray(QK4_0 / 2),
 ) : GgmlType<BlockQ40, BlockQ80> {
+    public fun clone(): BlockQ40 = BlockQ40(d, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q4_0
+        public fun typeLayout(): TypeLayout<BlockQ40> =
+            object : TypeLayout<BlockQ40> {
+                override val alignBytes: Long = 2L
+                override val sizeBytes: Long = alignUpBytes((2L + ((QK4_0 / 2).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ40 =
+                    BlockQ40(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveArrayLayouts.uByteArray((QK4_0 / 2).toInt())).readNative(addr + 2L),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ40) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveArrayLayouts.uByteArray((QK4_0 / 2).toInt())).writeNative(addr + 2L, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ40 =
+                    BlockQ40(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.uByteArray((QK4_0 / 2).toInt())).readBytes(buf, offset + 2),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ40) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveArrayLayouts.uByteArray((QK4_0 / 2).toInt())).writeBytes(buf, offset + 2, value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q40
 
         public val BLCK_SIZE: Int = QK4_0
 
@@ -154,7 +210,7 @@ public class BlockQ40(
             for ((i, ys1) in ys.mapIndexed { index, item -> Pair(index, item) }) {
                 var amax = 0.0f
                 var max = 0.0f
-                val xs1 = ((xs).slice(i * qk until (i + 1) * qk))
+                val xs1 = ((xs).subList(i * qk, (i + 1) * qk))
                 for (x in xs1.iter()) {
                     if (amax < x.abs()) {
                         amax = x.abs()
@@ -172,8 +228,8 @@ public class BlockQ40(
                 for ((j, q) in ys1.qs.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
                     val x0 = xs1[j] * id
                     val x1 = xs1[qk / 2 + j] * id
-                    val xi0 = UByte.min(15, (x0 + 8.5).toUByte())
-                    val xi1 = UByte.min(15, (x1 + 8.5).toUByte())
+                    val xi0 = minOf(15, (x0 + 8.5).toUByte())
+                    val xi1 = minOf(15, (x1 + 8.5).toUByte())
                     q = xi0 or (xi1 shl 4)
                 }
             }
@@ -184,10 +240,8 @@ public class BlockQ40(
             if (hasAvx2Fma()) {
                 return vecDotQ40Q80(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ40Q80(n, xs, ys)
-            return io.github.kotlinmania.candle.quantized.simd128
-                .vecDotQ40Q80(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ40Q80(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.simd128.vecDotQ40Q80(n, xs, ys)
             return BlockQ40.vecDotUnopt(n, xs, ys)
         }
 
@@ -210,16 +264,46 @@ public class BlockQ40(
 }
 
 public class BlockQ41(
-    internal var d: F16 = F16(),
-    internal var m: F16 = F16(),
-    internal var qs: UByteArray = UByteArray(QK4_1 / 2),
+    public var d: F16 = F16(),
+    public var m: F16 = F16(),
+    public var qs: UByteArray = UByteArray(QK4_1 / 2),
 ) : GgmlType<BlockQ41, BlockQ81> {
+    public fun clone(): BlockQ41 = BlockQ41(d, m, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q4_1
+        public fun typeLayout(): TypeLayout<BlockQ41> =
+            object : TypeLayout<BlockQ41> {
+                override val alignBytes: Long = 2L
+                override val sizeBytes: Long = alignUpBytes((4L + ((QK4_1 / 2).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ41 =
+                    BlockQ41(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + 2L),
+                        (PrimitiveArrayLayouts.uByteArray((QK4_1 / 2).toInt())).readNative(addr + 4L),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ41) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + 2L, value.m)
+                    (PrimitiveArrayLayouts.uByteArray((QK4_1 / 2).toInt())).writeNative(addr + 4L, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ41 =
+                    BlockQ41(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + 2),
+                        (PrimitiveArrayLayouts.uByteArray((QK4_1 / 2).toInt())).readBytes(buf, offset + 4),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ41) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + 2, value.m)
+                    (PrimitiveArrayLayouts.uByteArray((QK4_1 / 2).toInt())).writeBytes(buf, offset + 4, value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q41
 
         public val BLCK_SIZE: Int = QK4_1
 
-        public fun vecDot(n: ULong, xs: List<BlockQ41>, ys: List<BlockQ81>): Float = BlockQ41.vecDotUnopt(n, xs, ys)
+        public fun vecDot(n: Int, xs: List<BlockQ41>, ys: List<BlockQ81>): Float = BlockQ41.vecDotUnopt(n, xs, ys)
 
         public fun vecDotUnopt(n: Int, xs: List<BlockQ41>, ys: List<BlockQ81>): Float {
             // ggmlVecDotQ41Q81
@@ -245,12 +329,12 @@ public class BlockQ41(
             val qk = BlockQ41.BLCK_SIZE
             check(ys.size * qk == xs.size)
             for ((i, ys1) in ys.mapIndexed { index, item -> Pair(index, item) }) {
-                val xs1 = ((xs).slice(i * qk until (i + 1) * qk))
-                var min = Float.INFINITY
-                var max = Float.NEG_INFINITY
+                val xs1 = ((xs).subList(i * qk, (i + 1) * qk))
+                var min = Float.POSITIVE_INFINITY
+                var max = Float.NEGATIVE_INFINITY
                 for (x in xs1.iter()) {
-                    min = Float.min(x, min)
-                    max = Float.max(x, max)
+                    min = kmMinnumf32(x, min)
+                    max = kmMaxnumf32(x, max)
                 }
                 val d = (max - min) / ((1 shl 4) - 1).toFloat()
                 val id =
@@ -261,14 +345,11 @@ public class BlockQ41(
                     }
                 ys1.d = F16.fromF32(d)
                 ys1.m = F16.fromF32(min)
-                for ((j, q) in ys1.qs
-                    .iterMut()
-                    .take(qk / 2)
-                    .mapIndexed { index, item -> Pair(index, item) }) {
+                for ((j, q) in ys1.qs.iterMut().take(qk / 2).mapIndexed { index, item -> Pair(index, item) }) {
                     val x0 = (xs1[j] - min) * id
                     val x1 = (xs1[qk / 2 + j] - min) * id
-                    val xi0 = UByte.min(15, (x0 + 0.5).toUByte())
-                    val xi1 = UByte.min(15, (x1 + 0.5).toUByte())
+                    val xi0 = minOf(15, (x0 + 0.5f).toUByte())
+                    val xi1 = minOf(15, (x1 + 0.5f).toUByte())
                     q = xi0 or (xi1 shl 4)
                 }
             }
@@ -294,12 +375,42 @@ public class BlockQ41(
 }
 
 public class BlockQ50(
-    internal var d: F16 = F16(),
-    internal var qh: UByteArray = UByteArray(4),
-    internal var qs: UByteArray = UByteArray(QK5_0 / 2),
+    public var d: F16 = F16(),
+    public var qh: UByteArray = UByteArray(4),
+    public var qs: UByteArray = UByteArray(QK5_0 / 2),
 ) : GgmlType<BlockQ50, BlockQ80> {
+    public fun clone(): BlockQ50 = BlockQ50(d, qh, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q5_0
+        public fun typeLayout(): TypeLayout<BlockQ50> =
+            object : TypeLayout<BlockQ50> {
+                override val alignBytes: Long = 2L
+                override val sizeBytes: Long = alignUpBytes((6L + ((QK5_0 / 2).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ50 =
+                    BlockQ50(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveArrayLayouts.uByteArray(4)).readNative(addr + 2L),
+                        (PrimitiveArrayLayouts.uByteArray((QK5_0 / 2).toInt())).readNative(addr + 6L),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ50) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveArrayLayouts.uByteArray(4)).writeNative(addr + 2L, value.qh)
+                    (PrimitiveArrayLayouts.uByteArray((QK5_0 / 2).toInt())).writeNative(addr + 6L, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ50 =
+                    BlockQ50(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.uByteArray(4)).readBytes(buf, offset + 2),
+                        (PrimitiveArrayLayouts.uByteArray((QK5_0 / 2).toInt())).readBytes(buf, offset + 6),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ50) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveArrayLayouts.uByteArray(4)).writeBytes(buf, offset + 2, value.qh)
+                    (PrimitiveArrayLayouts.uByteArray((QK5_0 / 2).toInt())).writeBytes(buf, offset + 6, value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q50
 
         public val BLCK_SIZE: Int = QK5_0
 
@@ -332,7 +443,7 @@ public class BlockQ50(
             // quantizeRowQ50
             check(ys.size * BlockQ50.BLCK_SIZE == xs.size)
             for ((i, ys1) in ys.mapIndexed { index, item -> Pair(index, item) }) {
-                val xs1 = ((xs).slice(i * BlockQ50.BLCK_SIZE until (i + 1) * BlockQ50.BLCK_SIZE))
+                val xs1 = ((xs).subList(i * BlockQ50.BLCK_SIZE, (i + 1) * BlockQ50.BLCK_SIZE))
                 var amax = 0.0f
                 var max = 0.0f
                 for (x in xs1.iter()) {
@@ -385,17 +496,51 @@ public class BlockQ50(
 }
 
 public class BlockQ51(
-    internal var d: F16 = F16(),
-    internal var m: F16 = F16(),
-    internal var qh: UByteArray = UByteArray(4),
-    internal var qs: UByteArray = UByteArray(QK5_1 / 2),
+    public var d: F16 = F16(),
+    public var m: F16 = F16(),
+    public var qh: UByteArray = UByteArray(4),
+    public var qs: UByteArray = UByteArray(QK5_1 / 2),
 ) : GgmlType<BlockQ51, BlockQ81> {
+    public fun clone(): BlockQ51 = BlockQ51(d, m, qh, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q5_1
+        public fun typeLayout(): TypeLayout<BlockQ51> =
+            object : TypeLayout<BlockQ51> {
+                override val alignBytes: Long = 2L
+                override val sizeBytes: Long = alignUpBytes((8L + ((QK5_1 / 2).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ51 =
+                    BlockQ51(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + 2L),
+                        (PrimitiveArrayLayouts.uByteArray(4)).readNative(addr + 4L),
+                        (PrimitiveArrayLayouts.uByteArray((QK5_1 / 2).toInt())).readNative(addr + 8L),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ51) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + 2L, value.m)
+                    (PrimitiveArrayLayouts.uByteArray(4)).writeNative(addr + 4L, value.qh)
+                    (PrimitiveArrayLayouts.uByteArray((QK5_1 / 2).toInt())).writeNative(addr + 8L, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ51 =
+                    BlockQ51(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + 2),
+                        (PrimitiveArrayLayouts.uByteArray(4)).readBytes(buf, offset + 4),
+                        (PrimitiveArrayLayouts.uByteArray((QK5_1 / 2).toInt())).readBytes(buf, offset + 8),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ51) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + 2, value.m)
+                    (PrimitiveArrayLayouts.uByteArray(4)).writeBytes(buf, offset + 4, value.qh)
+                    (PrimitiveArrayLayouts.uByteArray((QK5_1 / 2).toInt())).writeBytes(buf, offset + 8, value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q51
 
         public val BLCK_SIZE: Int = QK5_1
 
-        public fun vecDot(n: ULong, xs: List<BlockQ51>, ys: List<BlockQ81>): Float = BlockQ51.vecDotUnopt(n, xs, ys)
+        public fun vecDot(n: Int, xs: List<BlockQ51>, ys: List<BlockQ81>): Float = BlockQ51.vecDotUnopt(n, xs, ys)
 
         public fun vecDotUnopt(n: Int, xs: List<BlockQ51>, ys: List<BlockQ81>): Float {
             val qk = BlockQ51.BLCK_SIZE
@@ -423,12 +568,12 @@ public class BlockQ51(
             val qk = BlockQ51.BLCK_SIZE
             check(ys.size * qk == xs.size)
             for ((i, ys1) in ys.mapIndexed { index, item -> Pair(index, item) }) {
-                val xs1 = ((xs).slice(i * qk until (i + 1) * qk))
-                var min = Float.INFINITY
-                var max = Float.NEG_INFINITY
+                val xs1 = ((xs).subList(i * qk, (i + 1) * qk))
+                var min = Float.POSITIVE_INFINITY
+                var max = Float.NEGATIVE_INFINITY
                 for (x in xs1.iter()) {
-                    min = Float.min(x, min)
-                    max = Float.max(x, max)
+                    min = kmMinnumf32(x, min)
+                    max = kmMaxnumf32(x, max)
                 }
                 val d = (max - min) / ((1 shl 5) - 1).toFloat()
                 val id =
@@ -440,14 +585,11 @@ public class BlockQ51(
                 ys1.d = F16.fromF32(d)
                 ys1.m = F16.fromF32(min)
                 var qh = 0u
-                for ((j, q) in ys1.qs
-                    .iterMut()
-                    .take(qk / 2)
-                    .mapIndexed { index, item -> Pair(index, item) }) {
+                for ((j, q) in ys1.qs.iterMut().take(qk / 2).mapIndexed { index, item -> Pair(index, item) }) {
                     val x0 = (xs1[j] - min) * id
                     val x1 = (xs1[qk / 2 + j] - min) * id
-                    val xi0 = (x0 + 0.5).toUByte()
-                    val xi1 = (x1 + 0.5).toUByte()
+                    val xi0 = (x0 + 0.5f).toUByte()
+                    val xi1 = (x1 + 0.5f).toUByte()
                     q = (xi0 and 0x0Fu.toUByte()) or (((xi1 and 0x0Fu.toUByte()).toUInt() shl 4).toUByte())
                     // get the 5-th bit and store it in qh at the right position
                     qh = qh or (((xi0.toUInt() and 0x10u) shr 4) shl j.toInt())
@@ -480,11 +622,37 @@ public class BlockQ51(
 }
 
 public class BlockQ80(
-    internal var d: F16 = F16(),
-    internal var qs: ByteArray = ByteArray(QK8_0),
+    public var d: F16 = F16(),
+    public var qs: ByteArray = ByteArray(QK8_0),
 ) : GgmlType<BlockQ80, BlockQ80> {
+    public fun clone(): BlockQ80 = BlockQ80(d, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q8_0
+        public fun typeLayout(): TypeLayout<BlockQ80> =
+            object : TypeLayout<BlockQ80> {
+                override val alignBytes: Long = 2L
+                override val sizeBytes: Long = alignUpBytes((2L + ((QK8_0).toLong() * (PrimitiveLayouts.I8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ80 =
+                    BlockQ80(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveArrayLayouts.byteArray((QK8_0).toInt())).readNative(addr + 2L),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ80) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveArrayLayouts.byteArray((QK8_0).toInt())).writeNative(addr + 2L, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ80 =
+                    BlockQ80(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.byteArray((QK8_0).toInt())).readBytes(buf, offset + 2),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ80) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveArrayLayouts.byteArray((QK8_0).toInt())).writeBytes(buf, offset + 2, value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q80
 
         public val BLCK_SIZE: Int = QK8_0
 
@@ -511,10 +679,8 @@ public class BlockQ80(
             if (hasAvx2Fma()) {
                 return vecDotQ80Q80(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ80Q80(n, xs, ys)
-            return io.github.kotlinmania.candle.quantized.simd128
-                .vecDotQ80Q80(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ80Q80(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.simd128.vecDotQ80Q80(n, xs, ys)
             return BlockQ80.vecDotUnopt(n, xs, ys)
         }
 
@@ -539,16 +705,46 @@ public class BlockQ80(
 }
 
 public class BlockQ81(
-    internal var d: F16 = F16(),
-    internal var s: F16 = F16(),
-    internal var qs: ByteArray = ByteArray(QK8_1),
+    public var d: F16 = F16(),
+    public var s: F16 = F16(),
+    public var qs: ByteArray = ByteArray(QK8_1),
 ) : GgmlType<BlockQ81, BlockQ81> {
+    public fun clone(): BlockQ81 = BlockQ81(d, s, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q8_1
+        public fun typeLayout(): TypeLayout<BlockQ81> =
+            object : TypeLayout<BlockQ81> {
+                override val alignBytes: Long = 2L
+                override val sizeBytes: Long = alignUpBytes((4L + ((QK8_1).toLong() * (PrimitiveLayouts.I8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ81 =
+                    BlockQ81(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + 2L),
+                        (PrimitiveArrayLayouts.byteArray((QK8_1).toInt())).readNative(addr + 4L),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ81) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + 2L, value.s)
+                    (PrimitiveArrayLayouts.byteArray((QK8_1).toInt())).writeNative(addr + 4L, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ81 =
+                    BlockQ81(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + 2),
+                        (PrimitiveArrayLayouts.byteArray((QK8_1).toInt())).readBytes(buf, offset + 4),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ81) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + 2, value.s)
+                    (PrimitiveArrayLayouts.byteArray((QK8_1).toInt())).writeBytes(buf, offset + 4, value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q81
 
         public val BLCK_SIZE: Int = QK8_1
 
-        public fun vecDot(n: ULong, xs: List<BlockQ81>, ys: List<BlockQ81>): Float = BlockQ81.vecDotUnopt(n, xs, ys)
+        public fun vecDot(n: Int, xs: List<BlockQ81>, ys: List<BlockQ81>): Float = BlockQ81.vecDotUnopt(n, xs, ys)
 
         public fun vecDotUnopt(n: Int, xs: List<BlockQ81>, ys: List<BlockQ81>): Float {
             check(n.isMultipleOf(QK8_1)) { "vec_dot_q8_1_q8_1: $n is not divisible by $qk81" }
@@ -566,7 +762,7 @@ public class BlockQ81(
             check(ys.size * BlockQ81.BLCK_SIZE == xs.size)
             for ((i, ys1) in ys.mapIndexed { index, item -> Pair(index, item) }) {
                 var amax = 0.0f
-                val xs1 = ((xs).slice(i * BlockQ81.BLCK_SIZE until (i + 1) * BlockQ81.BLCK_SIZE))
+                val xs1 = ((xs).subList(i * BlockQ81.BLCK_SIZE, (i + 1) * BlockQ81.BLCK_SIZE))
                 for (x in xs1.iter()) {
                     amax = amax.max(x.abs())
                 }
@@ -582,8 +778,8 @@ public class BlockQ81(
                 for (j in 0 until BlockQ81.BLCK_SIZE / 2) {
                     val v0 = xs1[j] * id
                     val v1 = xs1[j + BlockQ81.BLCK_SIZE / 2] * id
-                    ys1.qs[j] = Float.round(v0).toByte()
-                    ys1.qs[j + BlockQ81.BLCK_SIZE / 2] = Float.round(v1).toByte()
+                    ys1.qs[j] = kmRoundf32(v0).toByte()
+                    ys1.qs[j + BlockQ81.BLCK_SIZE / 2] = kmRoundf32(v1).toByte()
                     sum += ys1.qs[j].toInt() + ys1.qs[j + BlockQ81.BLCK_SIZE / 2].toInt()
                 }
                 ys1.s = F16.fromF32(sum.toFloat()) * ys1.d
@@ -592,7 +788,7 @@ public class BlockQ81(
 
         public fun toFloat(xs: List<BlockQ81>, ys: MutableList<Float>) {
             check(xs.size * BlockQ81.BLCK_SIZE == ys.size)
-            val (yChunks, _) = ys.asChunksMut()
+            val (yChunks, _) = ys.asChunksMut(BlockQ81.BLCK_SIZE)
             for ((block, ys1) in (xs.zip(yChunks))) {
                 val d = block.d.toF32()
                 for ((dst, src) in (ys1.iterMut().zip(block.qs.iter()))) {
@@ -604,13 +800,50 @@ public class BlockQ81(
 }
 
 public class BlockQ2K(
-    internal var scales: UByteArray = UByteArray(QK_K / 16),
-    internal var qs: UByteArray = UByteArray(QK_K / 4),
-    internal var d: F16 = F16(),
-    internal var dmin: F16 = F16(),
+    public var scales: UByteArray = UByteArray(QK_K / 16),
+    public var qs: UByteArray = UByteArray(QK_K / 4),
+    public var d: F16 = F16(),
+    public var dmin: F16 = F16(),
 ) : GgmlType<BlockQ2K, BlockQ8K> {
+    public fun clone(): BlockQ2K = BlockQ2K(scales, qs, d, dmin)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q2K
+        public fun typeLayout(): TypeLayout<BlockQ2K> =
+            object : TypeLayout<BlockQ2K> {
+                override val alignBytes: Long = 2L
+                private val off1: Long = alignUpBytes(((QK_K / 16).toLong() * (PrimitiveLayouts.U8).strideBytes), 1L)
+                private val off2: Long = alignUpBytes((off1 + ((QK_K / 4).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                private val off3: Long = alignUpBytes((off2 + 2L), 2L)
+                override val sizeBytes: Long = alignUpBytes((off3 + 2L), 2L)
+                override fun readNative(addr: Long): BlockQ2K =
+                    BlockQ2K(
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 16).toInt())).readNative(addr),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).readNative(addr + off1),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + off2),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + off3),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ2K) {
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 16).toInt())).writeNative(addr, value.scales)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).writeNative(addr + off1, value.qs)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + off2, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + off3, value.dmin)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ2K =
+                    BlockQ2K(
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 16).toInt())).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).readBytes(buf, offset + off1.toInt()),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + off2.toInt()),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + off3.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ2K) {
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 16).toInt())).writeBytes(buf, offset, value.scales)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).writeBytes(buf, offset + off1.toInt(), value.qs)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + off2.toInt(), value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + off3.toInt(), value.dmin)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q2k
 
         public val BLCK_SIZE: Int = QK_K
 
@@ -618,10 +851,8 @@ public class BlockQ2K(
             if (hasAvx2Fma()) {
                 return vecDotQ2kQ8k(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ2kQ8k(n, xs, ys)
-            return io.github.kotlinmania.candle.quantized.simd128
-                .vecDotQ2kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ2kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.simd128.vecDotQ2kQ8k(n, xs, ys)
             return BlockQ2K.vecDotUnopt(n, xs, ys)
         }
 
@@ -659,10 +890,10 @@ public class BlockQ2K(
                         isum += d1 * isuml
                         shift += 2
                         // adjust the indexing
-                        q8 = ((q8).slice(32 until q8.size))
+                        q8 = ((q8).subList(32, (q8).size))
                     }
                     // adjust the indexing
-                    q2 = ((q2).slice(32 until q2.size))
+                    q2 = ((q2).subList(32, (q2).size))
                 }
                 sumf += dall * isum.toFloat() - dmin * summs.toFloat()
             }
@@ -677,7 +908,7 @@ public class BlockQ2K(
                 val mins: FloatArray = FloatArray(QK_K / 16) { 0.0f }
                 val scales: FloatArray = FloatArray(QK_K / 16) { 0.0f }
                 for ((j, xScaleSlice) in x.chunks(16).mapIndexed { index, item -> Pair(index, item) }) {
-                    Pair(scales[j], mins[j]) = makeQkx1Quants(3, 5, xScaleSlice)
+                    run { val (destructVal0, destructVal1) = makeQkx1Quants(3, 5, xScaleSlice); scales[j] = destructVal0; mins[j] = destructVal1 }
                 }
                 // get max scale and max min and ensure they are >= 0.0
                 val maxScale = scales.fold(0.0, { max, value -> value.max(max) })
@@ -734,19 +965,19 @@ public class BlockQ2K(
                 val lm: UByteArray = UByteArray(QK_K / 16) { 0u.toUByte() }
                 val sumX2 = x.iter().map({ x1 -> x1 * x1 }).sum<Float>()
                 val sigma2 = sumX2 / QK_K.toFloat()
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(16)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     for ((l, wElem, xElem) in (weights.zip(xScaleSlice)).mapIndexed { index, item -> Pair(index, item) }) {
                         val imatrixRow = sblkIdx % (nPerRow / QK_K)
                         val imatrixW = imatrixWeights[imatrixRow * QK_K + 16 * j + l]
-                        wElem = imatrixW * (sigma2 + xElem * xElem).sqrt()
+                        wElem = imatrixW * kmSqrtf32((sigma2 + xElem * xElem))
                     }
                     val sumw = weights.sum<Float>()
                     sw[j] = sumw
-                    Pair(scales[j], mins[j]) = makeQkx3Quants(3, xScaleSlice, weights, -0.9f, 0.05f, 36, false)
+                    run { val (destructVal0, destructVal1) = makeQkx3Quants(3, xScaleSlice, weights, -0.9f, 0.05f, 36, false); scales[j] = destructVal0; mins[j] = destructVal1 }
                 }
-                val dBlock = makeQpQuants(QK_K / 16, 15u, scales, ls, sw)
-                val mBlock = makeQpQuants(QK_K / 16, 15u, mins, lm, sw)
+                val dBlock = makeQpQuants(QK_K / 16, 15u.toUByte(), scales, ls, sw)
+                val mBlock = makeQpQuants(QK_K / 16, 15u.toUByte(), mins, lm, sw)
                 block.d = F16.fromF32(dBlock)
                 block.dmin = F16.fromF32(mBlock)
                 for (j1 in 0 until QK_K / 16) {
@@ -778,8 +1009,8 @@ public class BlockQ2K(
                 val d = block.d.toF32()
                 val min = block.dmin.toF32()
                 var isMatch = 0
-                val (yChunks, _) = y.asChunksMut()
-                val (qsChunks, _) = block.qs.asChunks()
+                val (yChunks, _) = y.asChunksMut(128)
+                val (qsChunks, _) = block.qs.asChunks(32)
                 for ((yBlock, qs) in (yChunks.iterMut().zip(qsChunks))) {
                     // Step by 32 over q.
                     var shift = 0
@@ -789,7 +1020,7 @@ public class BlockQ2K(
                         isMatch += 1
                         val dl = d * (sc and 0xF).toFloat()
                         val ml = min * (sc shr 4).toFloat()
-                        for (q in ((qs).slice(0 until 16))) {
+                        for (q in ((qs).subList(0, 16))) {
                             val y1 = dl * ((q shr shift.toInt()) and 3).toFloat() - ml
                             yBlock[yBlockIndex] = y1
                             yBlockIndex += 1
@@ -798,7 +1029,7 @@ public class BlockQ2K(
                         isMatch += 1
                         val dl1 = d * (sc1 and 0xF).toFloat()
                         val ml1 = min * (sc1 shr 4).toFloat()
-                        for (q1 in ((qs).slice(16 until qs.size))) {
+                        for (q1 in ((qs).subList(16, (qs).size))) {
                             val y2 = dl1 * ((q1 shr shift.toInt()) and 3).toFloat() - ml1
                             yBlock[yBlockIndex] = y2
                             yBlockIndex += 1
@@ -812,13 +1043,50 @@ public class BlockQ2K(
 }
 
 public class BlockQ3K(
-    internal var hmask: UByteArray = UByteArray(QK_K / 8),
-    internal var qs: UByteArray = UByteArray(QK_K / 4),
-    internal var scales: UByteArray = UByteArray(12),
-    internal var d: F16 = F16(),
+    public var hmask: UByteArray = UByteArray(QK_K / 8),
+    public var qs: UByteArray = UByteArray(QK_K / 4),
+    public var scales: UByteArray = UByteArray(12),
+    public var d: F16 = F16(),
 ) : GgmlType<BlockQ3K, BlockQ8K> {
+    public fun clone(): BlockQ3K = BlockQ3K(hmask, qs, scales, d)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q3K
+        public fun typeLayout(): TypeLayout<BlockQ3K> =
+            object : TypeLayout<BlockQ3K> {
+                override val alignBytes: Long = 2L
+                private val off1: Long = alignUpBytes(((QK_K / 8).toLong() * (PrimitiveLayouts.U8).strideBytes), 1L)
+                private val off2: Long = alignUpBytes((off1 + ((QK_K / 4).toLong() * (PrimitiveLayouts.U8).strideBytes)), 1L)
+                private val off3: Long = alignUpBytes((off2 + 12L), 2L)
+                override val sizeBytes: Long = alignUpBytes((off3 + 2L), 2L)
+                override fun readNative(addr: Long): BlockQ3K =
+                    BlockQ3K(
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).readNative(addr),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).readNative(addr + off1),
+                        (PrimitiveArrayLayouts.uByteArray(12)).readNative(addr + off2),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + off3),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ3K) {
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).writeNative(addr, value.hmask)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).writeNative(addr + off1, value.qs)
+                    (PrimitiveArrayLayouts.uByteArray(12)).writeNative(addr + off2, value.scales)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + off3, value.d)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ3K =
+                    BlockQ3K(
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).readBytes(buf, offset + off1.toInt()),
+                        (PrimitiveArrayLayouts.uByteArray(12)).readBytes(buf, offset + off2.toInt()),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + off3.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ3K) {
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).writeBytes(buf, offset, value.hmask)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).writeBytes(buf, offset + off1.toInt(), value.qs)
+                    (PrimitiveArrayLayouts.uByteArray(12)).writeBytes(buf, offset + off2.toInt(), value.scales)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + off3.toInt(), value.d)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q3k
 
         public val BLCK_SIZE: Int = QK_K
 
@@ -826,8 +1094,7 @@ public class BlockQ3K(
             if (hasAvx2Fma()) {
                 return vecDotQ3kQ8k(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ3kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ3kQ8k(n, xs, ys)
             return BlockQ3K.vecDotUnopt(n, xs, ys)
         }
 
@@ -860,15 +1127,14 @@ public class BlockQ3K(
                         val zipSlice0 = a.iterMut().take(32)
                         for (i in 0 until minOf(zipSlice0.size, hmask.size)) {
                             val hmaskVal = hmask[i]
-                            zipSlice0[i] -=
-                                if (hmaskVal and m != 0) {
-                                    0
-                                } else {
-                                    4
-                                }
+                            zipSlice0[i] -= if (hmaskVal and m != 0) {
+                                0
+                            } else {
+                                4
+                            }
                         }
                     }
-                    a = ((a).slice(32 until a.size))
+                    a = ((a).sliceArray(32 until a.size))
                     m = m shl 1
                     run {
                         val zipSlice0 = a.iterMut().take(32)
@@ -881,15 +1147,14 @@ public class BlockQ3K(
                         val zipSlice0 = a.iterMut().take(32)
                         for (i in 0 until minOf(zipSlice0.size, hmask.size)) {
                             val hmaskVal = hmask[i]
-                            zipSlice0[i] -=
-                                if (hmaskVal and m != 0) {
-                                    0
-                                } else {
-                                    4
-                                }
+                            zipSlice0[i] -= if (hmaskVal and m != 0) {
+                                0
+                            } else {
+                                4
+                            }
                         }
                     }
-                    a = ((a).slice(32 until a.size))
+                    a = ((a).sliceArray(32 until a.size))
                     m = m shl 1
                     run {
                         val zipSlice0 = a.iterMut().take(32)
@@ -902,15 +1167,14 @@ public class BlockQ3K(
                         val zipSlice0 = a.iterMut().take(32)
                         for (i in 0 until minOf(zipSlice0.size, hmask.size)) {
                             val hmaskVal = hmask[i]
-                            zipSlice0[i] -=
-                                if (hmaskVal and m != 0) {
-                                    0
-                                } else {
-                                    4
-                                }
+                            zipSlice0[i] -= if (hmaskVal and m != 0) {
+                                0
+                            } else {
+                                4
+                            }
                         }
                     }
-                    a = ((a).slice(32 until a.size))
+                    a = ((a).sliceArray(32 until a.size))
                     m = m shl 1
                     run {
                         val zipSlice0 = a.iterMut().take(32)
@@ -923,20 +1187,19 @@ public class BlockQ3K(
                         val zipSlice0 = a.iterMut().take(32)
                         for (i in 0 until minOf(zipSlice0.size, hmask.size)) {
                             val hmaskVal = hmask[i]
-                            zipSlice0[i] -=
-                                if (hmaskVal and m != 0) {
-                                    0
-                                } else {
-                                    4
-                                }
+                            zipSlice0[i] -= if (hmaskVal and m != 0) {
+                                0
+                            } else {
+                                4
+                            }
                         }
                     }
-                    a = ((a).slice(32 until a.size))
+                    a = ((a).sliceArray(32 until a.size))
                     m = m shl 1
-                    q3 = ((q3).slice(32 until q3.size))
+                    q3 = ((q3).subList(32, (q3).size))
                 }
                 a = aux8
-                LittleEndian.readU32Into(x.scales, ((auxs).slice(0 until 3)))
+                run { val subSlice1 = auxs.sliceArray(0 until 3); val subCall0 = LittleEndian.readU32Into(x.scales, subSlice1); subSlice1.copyInto(auxs, destinationOffset = 0); subCall0 }
                 val tmp = auxs[2]
                 auxs[2] = ((auxs[0] shr 4) and KMASK2) or (((tmp shr 4) and KMASK1) shl 4)
                 auxs[3] = ((auxs[1] shr 4) and KMASK2) or (((tmp shr 6) and KMASK1) shl 4)
@@ -944,23 +1207,23 @@ public class BlockQ3K(
                 auxs[1] = (auxs[1] and KMASK2) or (((tmp shr 2) and KMASK1) shl 4)
                 for (aux in auxs) {
                     for (scale in aux.toLeBytes()) {
-                        val scale1 = Byte.fromBeBytes(listOf(scale))
+                        val scale1 = ubyteArrayOf(scale)[0].toByte()
                         for (l in 0 until 8) {
                             aux16[l] = q8[l].toShort() * a[l].toShort()
                         }
                         for (l1 in 0 until 8) {
                             aux32[l1] += (scale1.toInt() - 32) * aux16[l1].toInt()
                         }
-                        q8 = ((q8).slice(8 until q8.size))
-                        a = ((a).slice(8 until a.size))
+                        q8 = ((q8).subList(8, (q8).size))
+                        a = ((a).sliceArray(8 until a.size))
                         for (l2 in 0 until 8) {
                             aux16[l2] = q8[l2].toShort() * a[l2].toShort()
                         }
                         for (l3 in 0 until 8) {
                             aux32[l3] += (scale1.toInt() - 32) * aux16[l3].toInt()
                         }
-                        q8 = ((q8).slice(8 until q8.size))
-                        a = ((a).slice(8 until a.size))
+                        q8 = ((q8).subList(8, (q8).size))
+                        a = ((a).sliceArray(8 until a.size))
                     }
                 }
                 val d = x.d.toF32() * y.d
@@ -974,14 +1237,14 @@ public class BlockQ3K(
         public fun fromFloat(xs: List<Float>, ys: MutableList<BlockQ3K>) {
             for ((block, x) in groupForQuantization(xs, ys)) {
                 val scales: FloatArray = FloatArray(QK_K / 16) { 0.0f }
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(16)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     scales[j] = makeQ3Quants(xScaleSlice, 4, true)
                 }
                 // Get max scale by absolute value.
                 var maxScale: Float = 0.0f
                 for (scale in scales) {
-                    if (scale.abs() > maxScale.abs()) {
+                    if (scale.abs() > kmFabsf32(maxScale)) {
                         maxScale = scale
                     }
                 }
@@ -1023,10 +1286,10 @@ public class BlockQ3K(
                 block.hmask.fill(0)
                 var m = 0
                 var hm = 1
-                for (ll in l) {
-                    if (ll > 3) {
+                for (idx in l.indices) {
+                    if (l[idx] > 3.toByte()) {
                         block.hmask[m] = block.hmask[m] or hm
-                        ll -= 4
+                        l[idx] -= 4
                     }
                     m += 1
                     if (m == QK_K / 8) {
@@ -1036,7 +1299,7 @@ public class BlockQ3K(
                 }
                 for (j3 in (0 until QK_K).stepBy(128)) {
                     for (lVal4 in 0 until 32) {
-                        block.qs[j3 / 4 + lVal4] = ((((((l[j3 + lVal4].toInt() or (l[j3 + lVal4 + 32] shl 2).toInt()).toByte()).toInt() or (l[j3 + lVal4 + 64] shl 4).toInt()).toByte()).toInt() or (l[j3 + lVal4 + 96] shl 6).toInt()).toByte()).toUByte()
+                        block.qs[j3 / 4 + lVal4] = ((((((l[j3 + lVal4].toInt() or ((l[j3 + lVal4 + 32].toInt() shl 2).toByte()).toInt()).toByte()).toInt() or ((l[j3 + lVal4 + 64].toInt() shl 4).toByte()).toInt()).toByte()).toInt() or ((l[j3 + lVal4 + 96].toInt() shl 6).toByte()).toInt()).toByte()).toUByte()
                     }
                 }
             }
@@ -1044,28 +1307,28 @@ public class BlockQ3K(
 
         public fun fromFloatImatrix(xs: List<Float>, ys: MutableList<BlockQ3K>, imatrixWeights: List<Float>, nPerRow: Int) {
             for ((sblkIdx, block, x) in groupForQuantization(xs, ys).intoIter().mapIndexed { index, item -> Pair(index, item) }) {
-                val localStorageL1281C12 = AddressableArrayLocal(FloatArray(QK_K / 16) { 0.0f }, FixedArrayTypeLayout(PrimitiveLayouts.F32, (QK_K / 16).toInt()))
-                var scales by localStorageL1281C12
-                val localStorageL1282C12 = AddressableArrayLocal(FloatArray(16) { 0.0f }, FixedArrayTypeLayout(PrimitiveLayouts.F32, (16).toInt()))
-                var weights by localStorageL1282C12
-                val localStorageL1283C12 = AddressableArrayLocal(FloatArray(QK_K / 16) { 0.0f }, FixedArrayTypeLayout(PrimitiveLayouts.F32, (QK_K / 16).toInt()))
-                var sw by localStorageL1283C12
-                val localStorageL1284C12 = AddressableArrayLocal(ByteArray(QK_K / 16) { 0.toByte() }, FixedArrayTypeLayout(PrimitiveLayouts.I8, (QK_K / 16).toInt()))
-                var ls by localStorageL1284C12
-                val localStorageL1285C12 = AddressableArrayLocal(ByteArray(QK_K) { 0.toByte() }, FixedArrayTypeLayout(PrimitiveLayouts.I8, (QK_K).toInt()))
-                var l by localStorageL1285C12
+                val localStorageL1281C12 = AddressableArrayLocal.fromFloatArray(FloatArray(QK_K / 16) { 0.0f })
+                val scales by localStorageL1281C12
+                val localStorageL1282C12 = AddressableArrayLocal.fromFloatArray(FloatArray(16) { 0.0f })
+                val weights by localStorageL1282C12
+                val localStorageL1283C12 = AddressableArrayLocal.fromFloatArray(FloatArray(QK_K / 16) { 0.0f })
+                val sw by localStorageL1283C12
+                val localStorageL1284C12 = AddressableArrayLocal.fromByteArray(ByteArray(QK_K / 16) { 0.toByte() })
+                val ls by localStorageL1284C12
+                val localStorageL1285C12 = AddressableArrayLocal.fromByteArray(ByteArray(QK_K) { 0.toByte() })
+                val l by localStorageL1285C12
                 val sumX2 = x.iter().map({ x1 -> x1 * x1 }).sum<Float>()
                 val sigma2 = 2.0f * sumX2 / QK_K.toFloat()
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(16)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     for ((lIdx, wElem, xElem) in (weights.zip(xScaleSlice)).mapIndexed { index, item -> Pair(index, item) }) {
                         val imatrixRow = sblkIdx % (nPerRow / QK_K)
                         val imatrixW = imatrixWeights[imatrixRow * QK_K + 16 * j + lIdx]
-                        wElem = imatrixW * (sigma2 + xElem * xElem).sqrt()
+                        wElem = imatrixW * kmSqrtf32((sigma2 + xElem * xElem))
                     }
                     val sumw = weights.sum<Float>()
                     sw[j] = sumw
-                    scales[j] = makeQxQuants(16, 4, xScaleSlice.asPtr(), MutPtr((localStorageL1285C12.elementMutPtr(0)).rawAddress + ((16 * j).toLong() * (PrimitiveLayouts.I8).strideBytes)), 1, localStorageL1282C12.elementConstPtr(0))
+                    scales[j] = makeQxQuants(16, 4, xScaleSlice.asPtr(), localStorageL1285C12.elementMutPtr(0).add((16 * j).toInt(), PrimitiveLayouts.I8), 1, localStorageL1282C12.elementConstPtr(0))
                 }
                 block.scales.fill(0)
                 val dBlock = makeQxQuants(QK_K / 16, 32, localStorageL1281C12.elementConstPtr(0), localStorageL1284C12.elementMutPtr(0), 1, localStorageL1283C12.elementConstPtr(0))
@@ -1098,10 +1361,10 @@ public class BlockQ3K(
                 block.hmask.fill(0)
                 var m = 0
                 var hm = 1
-                for (ll in l) {
-                    if (ll > 3) {
+                for (idx in l.indices) {
+                    if (l[idx] > 3.toByte()) {
                         block.hmask[m] = block.hmask[m] or hm
-                        ll -= 4
+                        l[idx] -= 4
                     }
                     m += 1
                     if (m == QK_K / 8) {
@@ -1111,7 +1374,7 @@ public class BlockQ3K(
                 }
                 for (j3 in (0 until QK_K).stepBy(128)) {
                     for (lVal3 in 0 until 32) {
-                        block.qs[j3 / 4 + lVal3] = ((((((l[j3 + lVal3].toInt() or (l[j3 + lVal3 + 32] shl 2).toInt()).toByte()).toInt() or (l[j3 + lVal3 + 64] shl 4).toInt()).toByte()).toInt() or (l[j3 + lVal3 + 96] shl 6).toInt()).toByte()).toUByte()
+                        block.qs[j3 / 4 + lVal3] = ((((((l[j3 + lVal3].toInt() or ((l[j3 + lVal3 + 32].toInt() shl 2).toByte()).toInt()).toByte()).toInt() or ((l[j3 + lVal3 + 64].toInt() shl 4).toByte()).toInt()).toByte()).toInt() or ((l[j3 + lVal3 + 96].toInt() shl 6).toByte()).toInt()).toByte()).toUByte()
                     }
                 }
             }
@@ -1123,42 +1386,40 @@ public class BlockQ3K(
             val KMASK2: UInt = 0x0f0f0f0fu
             for ((block, y) in groupForDequantization(xs, ys)) {
                 // Reconstruct the scales
-                val localStorageL1384C12 = AddressableArrayLocal(IntArray(4) { 0 }, FixedArrayTypeLayout(PrimitiveLayouts.I32, (4).toInt()))
-                var aux by localStorageL1384C12
-                LittleEndian.readU32Into(block.scales, ((aux).slice(0 until 3)))
+                val localStorageL1384C12 = AddressableArrayLocal.fromIntArray(IntArray(4) { 0 })
+                val aux by localStorageL1384C12
+                run { val subSlice1 = aux.sliceArray(0 until 3); val subCall0 = LittleEndian.readU32Into(block.scales, subSlice1); subSlice1.copyInto(aux, destinationOffset = 0); subCall0 }
                 val tmp = aux[2]
                 aux[2] = ((aux[0] shr 4) and KMASK2) or (((tmp shr 4) and KMASK1) shl 4)
                 aux[3] = ((aux[1] shr 4) and KMASK2) or (((tmp shr 6) and KMASK1) shl 4)
                 aux[0] = (aux[0] and KMASK2) or (((tmp) and KMASK1) shl 4)
                 aux[1] = (aux[1] and KMASK2) or (((tmp shr 2) and KMASK1) shl 4)
                 // Transfer the scales into an i8 array
-                val scales: MutableList<Byte> = fromRawPartsMut(MutPtr(localStorageL1384C12.elementMutPtr(0).rawAddress, localStorageL1384C12.elementMutPtr(0).rawMeta), 16)
+                val scales: MutableList<Byte> = linearMutSliceView((localStorageL1384C12.elementMutPtr(0)).let { ptrSrc -> MutPtr(ptrSrc.rawAddress, ptrSrc.rawMeta) }, 16, PrimitiveLayouts.I8)
                 val dAll = block.d.toF32()
                 var m = 1
                 var isMatch = 0
                 // Dequantize both 128 long blocks
                 // 32 qs values per 128 long block
                 // Each 16 elements get a scale
-                val (yChunks, _) = y.asChunksMut()
-                val (qsChunks, _) = block.qs.asChunks()
+                val (yChunks, _) = y.asChunksMut(128)
+                val (qsChunks, _) = block.qs.asChunks(32)
                 for ((y1, qs) in (yChunks.iterMut().zip(qsChunks))) {
                     var shift = 0
-                    val (scopedYChunks, _) = y1.asChunksMut()
+                    val (scopedYChunks, _) = y1.asChunksMut(32)
                     for (shiftScopedY in scopedYChunks) {
-                        val (shiftScopedChunks, _) = shiftScopedY.asChunksMut()
+                        val (shiftScopedChunks, _) = shiftScopedY.asChunksMut(16)
                         for ((scaleIndex, scaleScopedY) in shiftScopedChunks.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
                             val dl = dAll * (scales[isMatch].toFloat() - 32.0f)
                             for ((i, innerY) in scaleScopedY.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
                                 val newY =
                                     dl *
-                                        (
-                                            ((qs[i + 16 * scaleIndex] shr shift.toInt()) and 3).toByte() -
-                                                if ((block.hmask[i + 16 * scaleIndex] and m) == 0) {
-                                                    4
-                                                } else {
-                                                    0
-                                                }
-                                        ).toFloat()
+                                        (((qs[i + 16 * scaleIndex] shr shift.toInt()) and 3).toByte() -
+                                            if ((block.hmask[i + 16 * scaleIndex] and m) == 0) {
+                                                4
+                                            } else {
+                                                0
+                                            }).toFloat()
                                 innerY = newY
                             }
                             // 16 block finished => advance scale index
@@ -1176,13 +1437,48 @@ public class BlockQ3K(
 
 // https://github.com/ggerganov/llama.cpp/blob/468ea24fb4633a0d681f7ac84089566c1c6190cb/kQuants.h#L82
 public class BlockQ4K(
-    internal var d: F16 = F16(),
-    internal var dmin: F16 = F16(),
-    internal var scales: UByteArray = UByteArray(K_SCALE_SIZE),
-    internal var qs: UByteArray = UByteArray(QK_K / 2),
+    public var d: F16 = F16(),
+    public var dmin: F16 = F16(),
+    public var scales: UByteArray = UByteArray(K_SCALE_SIZE),
+    public var qs: UByteArray = UByteArray(QK_K / 2),
 ) : GgmlType<BlockQ4K, BlockQ8K> {
+    public fun clone(): BlockQ4K = BlockQ4K(d, dmin, scales, qs)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q4K
+        public fun typeLayout(): TypeLayout<BlockQ4K> =
+            object : TypeLayout<BlockQ4K> {
+                override val alignBytes: Long = 2L
+                private val off3: Long = alignUpBytes((4L + ((K_SCALE_SIZE).toLong() * (PrimitiveLayouts.U8).strideBytes)), 1L)
+                override val sizeBytes: Long = alignUpBytes((off3 + ((QK_K / 2).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ4K =
+                    BlockQ4K(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + 2L),
+                        (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).readNative(addr + 4L),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).readNative(addr + off3),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ4K) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + 2L, value.dmin)
+                    (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).writeNative(addr + 4L, value.scales)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).writeNative(addr + off3, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ4K =
+                    BlockQ4K(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + 2),
+                        (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).readBytes(buf, offset + 4),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).readBytes(buf, offset + off3.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ4K) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + 2, value.dmin)
+                    (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).writeBytes(buf, offset + 4, value.scales)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).writeBytes(buf, offset + off3.toInt(), value.qs)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q4k
 
         public val BLCK_SIZE: Int = QK_K
 
@@ -1190,10 +1486,8 @@ public class BlockQ4K(
             if (hasAvx2Fma()) {
                 return vecDotQ4kQ8k(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ4kQ8k(n, xs, ys)
-            return io.github.kotlinmania.candle.quantized.simd128
-                .vecDotQ4kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ4kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.simd128.vecDotQ4kQ8k(n, xs, ys)
             return BlockQ4K.vecDotUnopt(n, xs, ys)
         }
 
@@ -1227,22 +1521,22 @@ public class BlockQ4K(
                     for (l in 0 until 32) {
                         a[l] = (q41[l] and 0xF).toByte()
                     }
-                    a = ((a).slice(32 until a.size))
+                    a = ((a).sliceArray(32 until a.size))
                     for (l1 in 0 until 32) {
                         a[l1] = (q41[l1] shr 4).toByte()
                     }
-                    a = ((a).slice(32 until a.size))
-                    q41 = ((q41).slice(32 until q41.size))
+                    a = ((a).sliceArray(32 until a.size))
+                    q41 = ((q41).subList(32, (q41).size))
                 }
-                LittleEndian.readU32Into(x.scales, ((utmp).slice(0 until 3)))
+                run { val subSlice1 = utmp.sliceArray(0 until 3); val subCall0 = LittleEndian.readU32Into(x.scales, subSlice1); subSlice1.copyInto(utmp, destinationOffset = 0); subCall0 }
                 utmp[3] = ((utmp[2] shr 4) and KMASK2) or (((utmp[1] shr 6) and KMASK3) shl 4)
                 val uaux = utmp[1] and KMASK1
                 utmp[1] = (utmp[2] and KMASK2) or (((utmp[0] shr 6) and KMASK3) shl 4)
                 utmp[2] = uaux
                 utmp[0] = utmp[0] and KMASK1
                 // extract scales and mins
-                LittleEndian.writeU32Into(((utmp).slice(0 until 2)), scales)
-                LittleEndian.writeU32Into(((utmp).slice(2 until 4)), mins)
+                LittleEndian.writeU32Into(((utmp).sliceArray(0 until 2)), scales)
+                LittleEndian.writeU32Into(((utmp).sliceArray(2 until 4)), mins)
                 var sumi = 0
                 for (j in 0 until QK_K / 16) {
                     sumi += y.bsums[j].toInt() * mins[j / 2].toInt()
@@ -1258,8 +1552,8 @@ public class BlockQ4K(
                         for (l3 in 0 until 8) {
                             aux32[l3] += scale1 * aux16[l3].toInt()
                         }
-                        q81 = ((q81).slice(8 until q81.size))
-                        a1 = ((a1).slice(8 until a1.size))
+                        q81 = ((q81).subList(8, (q81).size))
+                        a1 = ((a1).sliceArray(8 until a1.size))
                     }
                 }
                 val d = x.d.toF32() * y.d
@@ -1276,9 +1570,9 @@ public class BlockQ4K(
             for ((block, x) in groupForQuantization(xs, ys)) {
                 val mins: FloatArray = FloatArray(QK_K / 32) { 0.0f }
                 val scales: FloatArray = FloatArray(QK_K / 32) { 0.0f }
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(32)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
-                    Pair(scales[j], mins[j]) = makeQkx1Quants(15, 5, xScaleSlice)
+                    run { val (destructVal0, destructVal1) = makeQkx1Quants(15, 5, xScaleSlice); scales[j] = destructVal0; mins[j] = destructVal1 }
                 }
                 // get max scale and max min and ensure they are >= 0.0
                 val maxScale = scales.fold(0.0, { max, value -> value.max(max) })
@@ -1341,19 +1635,19 @@ public class BlockQ4K(
                 val lm: UByteArray = UByteArray(QK_K / 32) { 0u.toUByte() }
                 val sumX2 = x.iter().map({ x1 -> x1 * x1 }).sum<Float>()
                 val sigma2 = 2.0f * sumX2 / QK_K.toFloat()
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(32)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     for ((l, wElem, xElem) in (weights.zip(xScaleSlice)).mapIndexed { index, item -> Pair(index, item) }) {
                         val imatrixRow = sblkIdx % (nPerRow / QK_K)
                         val imatrixW = imatrixWeights[imatrixRow * QK_K + 32 * j + l]
-                        wElem = imatrixW * (sigma2 + xElem * xElem).sqrt()
+                        wElem = imatrixW * kmSqrtf32((sigma2 + xElem * xElem))
                     }
                     val sumw = weights.sum<Float>()
                     sw[j] = sumw
-                    Pair(scales[j], mins[j]) = makeQkx3Quants(15, xScaleSlice, weights, -0.9f, 0.05f, 36, false)
+                    run { val (destructVal0, destructVal1) = makeQkx3Quants(15, xScaleSlice, weights, -0.9f, 0.05f, 36, false); scales[j] = destructVal0; mins[j] = destructVal1 }
                 }
-                val dBlock = makeQpQuants(QK_K / 32, 63u, scales, ls, sw)
-                val mBlock = makeQpQuants(QK_K / 32, 63u, mins, lm, sw)
+                val dBlock = makeQpQuants(QK_K / 32, 63u.toUByte(), scales, ls, sw)
+                val mBlock = makeQpQuants(QK_K / 32, 63u.toUByte(), mins, lm, sw)
                 for (j1 in 0 until QK_K / 32) {
                     val lsVal = ls[j1]
                     val lmVal = lm[j1]
@@ -1399,7 +1693,7 @@ public class BlockQ4K(
                 var isMatch = 0
                 var ysIndex = 0
                 for (j in (0 until QK_K).stepBy(64)) {
-                    val q1 = ((q).slice(j / 2 until j / 2 + 32))
+                    val q1 = ((q).subList(j / 2, j / 2 + 32))
                     val (sc, m) = getScaleMinK4(isMatch, block.scales)
                     val d1 = d * sc.toFloat()
                     val m1 = min * m.toFloat()
@@ -1422,15 +1716,55 @@ public class BlockQ4K(
 }
 
 public class BlockQ5K(
-    internal var d: F16 = F16(),
-    internal var dmin: F16 = F16(),
-    internal var scales: UByteArray = UByteArray(K_SCALE_SIZE),
-    internal var qh: UByteArray = UByteArray(QK_K / 8),
-    internal var qs: UByteArray = UByteArray(QK_K / 2),
+    public var d: F16 = F16(),
+    public var dmin: F16 = F16(),
+    public var scales: UByteArray = UByteArray(K_SCALE_SIZE),
+    public var qh: UByteArray = UByteArray(QK_K / 8),
+    public var qs: UByteArray = UByteArray(QK_K / 2),
 ) : GgmlType<BlockQ5K, BlockQ8K> {
+    public fun clone(): BlockQ5K = BlockQ5K(d, dmin, scales, qh, qs)
+
     public companion object {
+        public fun typeLayout(): TypeLayout<BlockQ5K> =
+            object : TypeLayout<BlockQ5K> {
+                override val alignBytes: Long = 2L
+                private val off3: Long = alignUpBytes((4L + ((K_SCALE_SIZE).toLong() * (PrimitiveLayouts.U8).strideBytes)), 1L)
+                private val off4: Long = alignUpBytes((off3 + ((QK_K / 8).toLong() * (PrimitiveLayouts.U8).strideBytes)), 1L)
+                override val sizeBytes: Long = alignUpBytes((off4 + ((QK_K / 2).toLong() * (PrimitiveLayouts.U8).strideBytes)), 2L)
+                override fun readNative(addr: Long): BlockQ5K =
+                    BlockQ5K(
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + 2L),
+                        (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).readNative(addr + 4L),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).readNative(addr + off3),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).readNative(addr + off4),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ5K) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + 2L, value.dmin)
+                    (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).writeNative(addr + 4L, value.scales)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).writeNative(addr + off3, value.qh)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).writeNative(addr + off4, value.qs)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ5K =
+                    BlockQ5K(
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + 2),
+                        (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).readBytes(buf, offset + 4),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).readBytes(buf, offset + off3.toInt()),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).readBytes(buf, offset + off4.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ5K) {
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset, value.d)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + 2, value.dmin)
+                    (PrimitiveArrayLayouts.uByteArray((K_SCALE_SIZE).toInt())).writeBytes(buf, offset + 4, value.scales)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 8).toInt())).writeBytes(buf, offset + off3.toInt(), value.qh)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).writeBytes(buf, offset + off4.toInt(), value.qs)
+                }
+            }
+
         // https://github.com/ggerganov/llama.cpp/blob/8183159cf3def112f6d1fe94815fce70e1bffa12/kQuants.c#L928
-        public val DTYPE: GgmlDType = GgmlDType.Q5K
+        public val DTYPE: GgmlDType = GgmlDType.Q5k
 
         public val BLCK_SIZE: Int = QK_K
 
@@ -1438,8 +1772,7 @@ public class BlockQ5K(
             if (hasAvx2Fma()) {
                 return vecDotQ5kQ8k(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ5kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ5kQ8k(n, xs, ys)
             return BlockQ5K.vecDotUnopt(n, xs, ys)
         }
 
@@ -1474,8 +1807,8 @@ public class BlockQ5K(
                                 0
                             }
                     }
-                    a = ((a).slice(32 until a.size))
-                    m = m shl 1
+                    a = ((a).sliceArray(32 until a.size))
+                    m = ((m).toUInt() shl 1).toUByte()
                     for (l1 in 0 until 32) {
                         a[l1] = (q51[l1] shr 4).toByte()
                         a[l1] +=
@@ -1485,19 +1818,19 @@ public class BlockQ5K(
                                 0
                             }
                     }
-                    a = ((a).slice(32 until a.size))
-                    m = m shl 1
-                    q51 = ((q51).slice(32 until q51.size))
+                    a = ((a).sliceArray(32 until a.size))
+                    m = ((m).toUInt() shl 1).toUByte()
+                    q51 = ((q51).subList(32, (q51).size))
                 }
-                LittleEndian.readU32Into(x.scales, ((utmp).slice(0 until 3)))
+                run { val subSlice1 = utmp.sliceArray(0 until 3); val subCall0 = LittleEndian.readU32Into(x.scales, subSlice1); subSlice1.copyInto(utmp, destinationOffset = 0); subCall0 }
                 utmp[3] = ((utmp[2] shr 4) and KMASK2) or (((utmp[1] shr 6) and KMASK3) shl 4)
                 val uaux = utmp[1] and KMASK1
                 utmp[1] = (utmp[2] and KMASK2) or (((utmp[0] shr 6) and KMASK3) shl 4)
                 utmp[2] = uaux
                 utmp[0] = utmp[0] and KMASK1
                 // extract scales and mins
-                LittleEndian.writeU32Into(((utmp).slice(0 until 2)), scales)
-                LittleEndian.writeU32Into(((utmp).slice(2 until 4)), mins)
+                LittleEndian.writeU32Into(((utmp).sliceArray(0 until 2)), scales)
+                LittleEndian.writeU32Into(((utmp).sliceArray(2 until 4)), mins)
                 var sumi = 0
                 for (j in 0 until QK_K / 16) {
                     sumi += y.bsums[j].toInt() * mins[j / 2].toInt()
@@ -1513,8 +1846,8 @@ public class BlockQ5K(
                         for (l3 in 0 until 8) {
                             aux32[l3] += scale1 * aux16[l3].toInt()
                         }
-                        q81 = ((q81).slice(8 until q81.size))
-                        a1 = ((a1).slice(8 until a1.size))
+                        q81 = ((q81).subList(8, (q81).size))
+                        a1 = ((a1).sliceArray(8 until a1.size))
                     }
                 }
                 val d = x.d.toF32() * y.d
@@ -1532,9 +1865,9 @@ public class BlockQ5K(
             for ((block, x) in groupForQuantization(xs, ys)) {
                 val mins: FloatArray = FloatArray(QK_K / 32) { 0.0f }
                 val scales: FloatArray = FloatArray(QK_K / 32) { 0.0f }
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(32)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
-                    Pair(scales[j], mins[j]) = makeQkx1Quants(31, 5, xScaleSlice)
+                    run { val (destructVal0, destructVal1) = makeQkx1Quants(31, 5, xScaleSlice); scales[j] = destructVal0; mins[j] = destructVal1 }
                 }
                 // get max scale and max min and ensure they are >= 0.0
                 val maxScale = scales.fold(0.0, { max, value -> value.max(max) })
@@ -1588,12 +1921,12 @@ public class BlockQ5K(
                     for (j3 in 0 until 32) {
                         var l1 = l[n + j3]
                         if (l1 > 15u.toUByte()) {
-                            l1 -= 16u
+                            l1 -= 16u.toUByte()
                             qh[j3] = qh[j3] or m1
                         }
                         var l2 = l[n + j3 + 32]
                         if (l2 > 15u.toUByte()) {
-                            l2 -= 16u
+                            l2 -= 16u.toUByte()
                             qh[j3] = qh[j3] or m2
                         }
                         ql[offset + j3] = l1 or ((l2.toUInt() shl 4).toUByte())
@@ -1614,22 +1947,22 @@ public class BlockQ5K(
                 val lm: UByteArray = UByteArray(QK_K / 32) { 0u.toUByte() }
                 val sumX2 = x.iter().map({ x1 -> x1 * x1 }).sum<Float>()
                 val sigma2 = 2.0f * sumX2 / QK_K.toFloat()
-                val (xChunks, _) = x.asChunks()
+                val (xChunks, _) = x.asChunks(32)
                 for ((j, xScaleSlice) in xChunks.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     for ((l, wElem, xElem) in (weights.zip(xScaleSlice)).mapIndexed { index, item -> Pair(index, item) }) {
                         val imatrixRow = sblkIdx % (nPerRow / QK_K)
                         val imatrixW = imatrixWeights[imatrixRow * QK_K + 32 * j + l]
-                        wElem = imatrixW * (sigma2 + xElem * xElem).sqrt()
+                        wElem = imatrixW * kmSqrtf32((sigma2 + xElem * xElem))
                     }
                     val sumw = weights.sum<Float>()
                     sw[j] = sumw
-                    Pair(scales[j], mins[j]) = makeQkx3Quants(31, xScaleSlice, weights, -0.9f, 0.05f, 36, false)
+                    run { val (destructVal0, destructVal1) = makeQkx3Quants(31, xScaleSlice, weights, -0.9f, 0.05f, 36, false); scales[j] = destructVal0; mins[j] = destructVal1 }
                 }
-                val dBlock = makeQpQuants(QK_K / 32, 63u, scales, ls, sw)
-                val mBlock = makeQpQuants(QK_K / 32, 63u, mins, lm, sw)
+                val dBlock = makeQpQuants(QK_K / 32, 63u.toUByte(), scales, ls, sw)
+                val mBlock = makeQpQuants(QK_K / 32, 63u.toUByte(), mins, lm, sw)
                 for (j1 in 0 until QK_K / 32) {
-                    val lsVal = ls[j1].min(63)
-                    val lmVal = lm[j1].min(63)
+                    val lsVal = ls[j1].min(63u.toUByte())
+                    val lmVal = lm[j1].min(63u.toUByte())
                     if (j1 < 4) {
                         block.scales[j1] = lsVal
                         block.scales[j1 + 4] = lmVal
@@ -1663,7 +1996,7 @@ public class BlockQ5K(
                     for (j3 in 0 until 32) {
                         var l1 = l1[n + j3]
                         if (l1 > 15u.toUByte()) {
-                            l1 -= 16u
+                            l1 -= 16u.toUByte()
                             qh[j3] = qh[j3] or m1
                         }
                         var l2 = l1[n + j3 + 32]
@@ -1691,7 +2024,7 @@ public class BlockQ5K(
                 var u2 = 2
                 var ysIndex = 0
                 for (j in (0 until QK_K).stepBy(64)) {
-                    val ql1 = ((ql).slice(j / 2 until j / 2 + 32))
+                    val ql1 = ((ql).subList(j / 2, j / 2 + 32))
                     val (sc, m) = getScaleMinK4(isMatch, block.scales)
                     val d1 = d * sc.toFloat()
                     val m1 = min * m.toFloat()
@@ -1728,13 +2061,50 @@ public class BlockQ5K(
 }
 
 public class BlockQ6K(
-    internal var ql: UByteArray = UByteArray(QK_K / 2),
-    internal var qh: UByteArray = UByteArray(QK_K / 4),
-    internal var scales: ByteArray = ByteArray(QK_K / 16),
-    internal var d: F16 = F16(),
+    public var ql: UByteArray = UByteArray(QK_K / 2),
+    public var qh: UByteArray = UByteArray(QK_K / 4),
+    public var scales: ByteArray = ByteArray(QK_K / 16),
+    public var d: F16 = F16(),
 ) : GgmlType<BlockQ6K, BlockQ8K> {
+    public fun clone(): BlockQ6K = BlockQ6K(ql, qh, scales, d)
+
     public companion object {
-        public val DTYPE: GgmlDType = GgmlDType.Q6K
+        public fun typeLayout(): TypeLayout<BlockQ6K> =
+            object : TypeLayout<BlockQ6K> {
+                override val alignBytes: Long = 2L
+                private val off1: Long = alignUpBytes(((QK_K / 2).toLong() * (PrimitiveLayouts.U8).strideBytes), 1L)
+                private val off2: Long = alignUpBytes((off1 + ((QK_K / 4).toLong() * (PrimitiveLayouts.U8).strideBytes)), 1L)
+                private val off3: Long = alignUpBytes((off2 + ((QK_K / 16).toLong() * (PrimitiveLayouts.I8).strideBytes)), 2L)
+                override val sizeBytes: Long = alignUpBytes((off3 + 2L), 2L)
+                override fun readNative(addr: Long): BlockQ6K =
+                    BlockQ6K(
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).readNative(addr),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).readNative(addr + off1),
+                        (PrimitiveArrayLayouts.byteArray((QK_K / 16).toInt())).readNative(addr + off2),
+                        (PrimitiveLayouts.F16_LAYOUT).readNative(addr + off3),
+                    )
+                override fun writeNative(addr: Long, value: BlockQ6K) {
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).writeNative(addr, value.ql)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).writeNative(addr + off1, value.qh)
+                    (PrimitiveArrayLayouts.byteArray((QK_K / 16).toInt())).writeNative(addr + off2, value.scales)
+                    (PrimitiveLayouts.F16_LAYOUT).writeNative(addr + off3, value.d)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ6K =
+                    BlockQ6K(
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).readBytes(buf, offset + off1.toInt()),
+                        (PrimitiveArrayLayouts.byteArray((QK_K / 16).toInt())).readBytes(buf, offset + off2.toInt()),
+                        (PrimitiveLayouts.F16_LAYOUT).readBytes(buf, offset + off3.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ6K) {
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 2).toInt())).writeBytes(buf, offset, value.ql)
+                    (PrimitiveArrayLayouts.uByteArray((QK_K / 4).toInt())).writeBytes(buf, offset + off1.toInt(), value.qh)
+                    (PrimitiveArrayLayouts.byteArray((QK_K / 16).toInt())).writeBytes(buf, offset + off2.toInt(), value.scales)
+                    (PrimitiveLayouts.F16_LAYOUT).writeBytes(buf, offset + off3.toInt(), value.d)
+                }
+            }
+
+        public val DTYPE: GgmlDType = GgmlDType.Q6k
 
         public val BLCK_SIZE: Int = QK_K
 
@@ -1742,10 +2112,8 @@ public class BlockQ6K(
             if (hasAvx2Fma()) {
                 return vecDotQ6kQ8k(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ6kQ8k(n, xs, ys)
-            return io.github.kotlinmania.candle.quantized.simd128
-                .vecDotQ6kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ6kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.simd128.vecDotQ6kQ8k(n, xs, ys)
             return BlockQ6K.vecDotUnopt(n, xs, ys)
         }
 
@@ -1762,19 +2130,19 @@ public class BlockQ6K(
 
         public fun vecDotUnopt(n: Int, xs: List<BlockQ6K>, ys: List<BlockQ8K>): Float {
             check(n.isMultipleOf(QK_K)) { "vec_dot_q6k_q8k: $n is not divisible by $qkK" }
-            val aux8 = List(QK_K) { 0 }
-            val aux16 = List(8) { 0 }
-            val sums = List(8) { 0.0f }
-            val aux32 = List(8) { 0.0f }
+            val aux8 = ByteArray(QK_K) { 0 }
+            val aux16 = ShortArray(8) { 0 }
+            val sums = MutableList(8) { 0.0f }
+            val aux32 = MutableList(8) { 0.0f }
             for ((x, y) in (xs.zip(ys))) {
                 val q4 = x.ql
                 val qh = x.qh
                 val q8 = y.qs
                 aux32.fill(0.0f)
                 for (j in (0 until QK_K).stepBy(128)) {
-                    val aux81 = ((aux8).slice(j until aux8.size))
-                    val q41 = ((q4).slice(j / 2 until q4.size))
-                    val qh1 = ((qh).slice(j / 4 until qh.size))
+                    val aux81 = ((aux8).sliceArray(j until aux8.size))
+                    val q41 = ((q4).subList(j / 2, (q4).size))
+                    val qh1 = ((qh).subList(j / 4, (qh).size))
                     for (l in 0 until 32) {
                         aux81[l] = (((q41[l] and 0xF) or ((qh1[l] and 3) shl 4)).toInt() - 32).toByte()
                         aux81[l + 32] = (((q41[l + 32] and 0xF) or (((qh1[l] shr 2) and 3) shl 4)).toInt() - 32).toByte()
@@ -1784,16 +2152,16 @@ public class BlockQ6K(
                 }
                 for ((j1, scale) in x.scales.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     val scale1 = scale.toFloat()
-                    val q81 = ((q8).slice(16 * j1 until q8.size))
-                    val aux82 = ((aux8).slice(16 * j1 until aux8.size))
+                    val q81 = ((q8).subList(16 * j1, (q8).size))
+                    val aux82 = ((aux8).sliceArray(16 * j1 until aux8.size))
                     for (l1 in 0 until 8) {
                         aux16[l1] = q81[l1].toShort() * aux82[l1].toShort()
                     }
                     for (l2 in 0 until 8) {
                         aux32[l2] += scale1 * aux16[l2].toFloat()
                     }
-                    val q82 = ((q81).slice(8 until q81.size))
-                    val aux83 = ((aux82).slice(8 until aux82.size))
+                    val q82 = ((q81).subList(8, (q81).size))
+                    val aux83 = ((aux82).subList(8, (aux82).size))
                     for (l3 in 0 until 8) {
                         aux16[l3] = q82[l3].toShort() * aux83[l3].toShort()
                     }
@@ -1802,27 +2170,27 @@ public class BlockQ6K(
                     }
                 }
                 val d = x.d.toF32() * y.d
-                for ((sum, a) in (sums.iterMut().zip(aux32.iter()))) {
+                for ((sum, a) in (ArrayDeque(sums).zip(ArrayDeque(aux32)))) {
                     sum += a * d
                 }
             }
-            return sums.iter().sum()
+            return ArrayDeque(sums).sum()
         }
 
         public fun fromFloat(xs: List<Float>, ys: MutableList<BlockQ6K>) {
             check(xs.size == ys.size * BlockQ6K.BLCK_SIZE)
-            val localStorageL2140C8 = AddressableArrayLocal(ByteArray(QK_K) { 0 }, FixedArrayTypeLayout(PrimitiveLayouts.I8, (QK_K).toInt()))
-            var l by localStorageL2140C8
-            val scales = List(QK_K / 16) { 0.0f }
+            val localStorageL2140C8 = AddressableArrayLocal.fromByteArray(ByteArray(QK_K) { 0 })
+            val l by localStorageL2140C8
+            val scales = MutableList(QK_K / 16) { 0.0f }
             var x = xs.asPtr()
             val l1 = localStorageL2140C8.elementMutPtr(0)
             for (y in ArrayDeque(ys)) {
                 var maxScale = 0.0f
                 var maxAbsScale = 0.0f
-                for ((ib, scale) in scales.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
-                    val scale = makeQxQuants(16, 32, x.add(16 * ib), l1.add(16 * ib), 1, ConstPtr(0L))
+                for ((ib, scale) in ArrayDeque(scales).mapIndexed { index, item -> Pair(index, item) }) {
+                    val scale = makeQxQuants(16, 32, x.add((16 * ib).toInt(), PrimitiveLayouts.F32), l1.add(16 * ib), 1, ConstPtr(0L))
                     scale = scale
-                    val absScale = scale.abs()
+                    val absScale = kmFabsf32(scale)
                     if (absScale > maxAbsScale) {
                         maxAbsScale = absScale
                         maxScale = scale
@@ -1830,7 +2198,7 @@ public class BlockQ6K(
                 }
                 val iscale = -128.0f / maxScale
                 y.d = F16.fromF32(1.0 / iscale)
-                for ((yScale, scale1) in (y.scales.iterMut().zip(scales.iter()))) {
+                for ((yScale, scale1) in (y.scales.iterMut().zip(ArrayDeque(scales)))) {
                     yScale = nearestInt(iscale * scale1).min(127).toByte()
                 }
                 for ((j, yScale1) in y.scales.iter().mapIndexed { index, item -> Pair(index, item) }) {
@@ -1839,7 +2207,7 @@ public class BlockQ6K(
                         continue
                     }
                     for (ii in 0 until 16) {
-                        val ll = nearestInt(x.add(16 * j + ii) / d).clamp(-32, 31)
+                        val ll = nearestInt((PrimitiveLayouts.F32).readNative((x.add((16.0f * j + ii).toInt(), PrimitiveLayouts.F32)).rawAddress) / d).clamp(-32, 31)
                         l1.add(16 * j + ii) = (ll + 32).toByte()
                     }
                 }
@@ -1858,26 +2226,26 @@ public class BlockQ6K(
                     ql = ql.add(64)
                     qh = qh.add(32)
                 }
-                x = x.add(QK_K)
+                x = x.add(QK_K, PrimitiveLayouts.F32)
             }
         }
 
         public fun fromFloatImatrix(xs: List<Float>, ys: MutableList<BlockQ6K>, imatrixWeights: List<Float>, nPerRow: Int) {
             check(xs.size == ys.size * BlockQ6K.BLCK_SIZE)
-            val localStorageL2212C8 = AddressableArrayLocal(ByteArray(QK_K) { 0 }, FixedArrayTypeLayout(PrimitiveLayouts.I8, (QK_K).toInt()))
-            var l by localStorageL2212C8
-            val scales = List(QK_K / 16) { 0.0f }
+            val localStorageL2212C8 = AddressableArrayLocal.fromByteArray(ByteArray(QK_K) { 0 })
+            val l by localStorageL2212C8
+            val scales = MutableList(QK_K / 16) { 0.0f }
             var x = xs.asPtr()
             val imatrixWeights1 = imatrixWeights.asPtr()
             val l1 = localStorageL2212C8.elementMutPtr(0)
             for ((sblkIdx, y) in ys.mapIndexed { index, item -> Pair(index, item) }) {
                 var maxScale = 0.0f
                 var maxAbsScale = 0.0f
-                for ((ib, scale) in scales.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
+                for ((ib, scale) in ArrayDeque(scales).mapIndexed { index, item -> Pair(index, item) }) {
                     val imatrixRow = sblkIdx % (nPerRow / QK_K)
-                    val scale = makeQxQuants(16, 32, x.add(16 * ib), l1.add(16 * ib), 1, imatrixWeights1.add(QK_K * imatrixRow + 16 * ib))
+                    val scale = makeQxQuants(16, 32, x.add((16 * ib).toInt(), PrimitiveLayouts.F32), l1.add(16 * ib), 1, imatrixWeights1.add(QK_K * imatrixRow + 16 * ib))
                     scale = scale
-                    val absScale = scale.abs()
+                    val absScale = kmFabsf32(scale)
                     if (absScale > maxAbsScale) {
                         maxAbsScale = absScale
                         maxScale = scale
@@ -1885,7 +2253,7 @@ public class BlockQ6K(
                 }
                 val iscale = -128.0f / maxScale
                 y.d = F16.fromF32(1.0 / iscale)
-                for ((yScale, scale1) in (y.scales.iterMut().zip(scales.iter()))) {
+                for ((yScale, scale1) in (y.scales.iterMut().zip(ArrayDeque(scales)))) {
                     yScale = nearestInt(iscale * scale1).min(127).toByte()
                 }
                 for ((j, yScale1) in y.scales.iter().mapIndexed { index, item -> Pair(index, item) }) {
@@ -1894,7 +2262,7 @@ public class BlockQ6K(
                         continue
                     }
                     for (ii in 0 until 16) {
-                        val ll = nearestInt(x.add(16 * j + ii) / d).clamp(-32, 31)
+                        val ll = nearestInt((PrimitiveLayouts.F32).readNative((x.add((16.0f * j + ii).toInt(), PrimitiveLayouts.F32)).rawAddress) / d).clamp(-32, 31)
                         l1.add(16 * j + ii) = (ll + 32).toByte()
                     }
                 }
@@ -1913,7 +2281,7 @@ public class BlockQ6K(
                     ql = ql.add(64)
                     qh = qh.add(32)
                 }
-                x = x.add(QK_K)
+                x = x.add(QK_K, PrimitiveLayouts.F32)
             }
         }
 
@@ -1928,10 +2296,10 @@ public class BlockQ6K(
                 val sc = x.scales
                 for (n in (0 until QK_K).stepBy(128)) {
                     val idx = n / 128
-                    val ys1 = ((ys).slice(idxX * QK_K + n until ys.size))
-                    val sc1 = ((sc).slice(8 * idx until sc.size))
-                    val ql1 = ((ql).slice(64 * idx until ql.size))
-                    val qh1 = ((qh).slice(32 * idx until qh.size))
+                    val ys1 = ys.subList(idxX * QK_K + n, ys.size)
+                    val sc1 = ((sc).subList(8 * idx, (sc).size))
+                    val ql1 = ((ql).subList(64 * idx, (ql).size))
+                    val qh1 = ((qh).subList(32 * idx, (qh).size))
                     for (l in 0 until 32) {
                         val isMatch = l / 16
                         val q1 = ((ql1[l] and 0xF) or ((qh1[l] and 3) shl 4)).toByte() - 32
@@ -1950,46 +2318,43 @@ public class BlockQ6K(
 }
 
 public class BlockQ8K(
-    internal var d: Float = 0.0f,
-    internal var qs: ByteArray = ByteArray(QK_K),
-    internal var bsums: ShortArray = ShortArray(QK_K / 16),
+    public var d: Float = 0.0f,
+    public var qs: ByteArray = ByteArray(QK_K),
+    public var bsums: ShortArray = ShortArray(QK_K / 16),
 ) : GgmlType<BlockQ8K, BlockQ8K> {
+    public fun clone(): BlockQ8K = BlockQ8K(d, qs, bsums)
+
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<BlockQ8K> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<BlockQ8K> {
+        public fun typeLayout(): TypeLayout<BlockQ8K> =
+            object : TypeLayout<BlockQ8K> {
                 override val alignBytes: Long = 4L
-                private val off2: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((4L + ((QK_K).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I8).strideBytes)), 2L)
-                override val sizeBytes: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off2 + ((QK_K / 16).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I16).strideBytes)), 4L)
+                private val off2: Long = alignUpBytes((4L + ((QK_K).toLong() * (PrimitiveLayouts.I8).strideBytes)), 2L)
+                override val sizeBytes: Long = alignUpBytes((off2 + ((QK_K / 16).toLong() * (PrimitiveLayouts.I16).strideBytes)), 4L)
                 override fun readNative(addr: Long): BlockQ8K =
                     BlockQ8K(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.F32).readNative(addr),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I8, (QK_K).toInt())
-                        ).readNative(addr + 4L).toByteArray(),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I16, (QK_K / 16).toInt())
-                        ).readNative(addr + off2).toShortArray(),
+                        (PrimitiveLayouts.F32).readNative(addr),
+                        (PrimitiveArrayLayouts.byteArray((QK_K).toInt())).readNative(addr + 4L),
+                        (PrimitiveArrayLayouts.shortArray((QK_K / 16).toInt())).readNative(addr + off2),
                     )
                 override fun writeNative(addr: Long, value: BlockQ8K) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.F32).writeNative(addr, value.d)
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I8, (QK_K).toInt())
-                    ).writeNative(addr + 4L, value.qs.toList())
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I16, (QK_K / 16).toInt())
-                    ).writeNative(addr + off2, value.bsums.toList())
+                    (PrimitiveLayouts.F32).writeNative(addr, value.d)
+                    (PrimitiveArrayLayouts.byteArray((QK_K).toInt())).writeNative(addr + 4L, value.qs)
+                    (PrimitiveArrayLayouts.shortArray((QK_K / 16).toInt())).writeNative(addr + off2, value.bsums)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BlockQ8K =
+                    BlockQ8K(
+                        (PrimitiveLayouts.F32).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.byteArray((QK_K).toInt())).readBytes(buf, offset + 4),
+                        (PrimitiveArrayLayouts.shortArray((QK_K / 16).toInt())).readBytes(buf, offset + off2.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ8K) {
+                    (PrimitiveLayouts.F32).writeBytes(buf, offset, value.d)
+                    (PrimitiveArrayLayouts.byteArray((QK_K).toInt())).writeBytes(buf, offset + 4, value.qs)
+                    (PrimitiveArrayLayouts.shortArray((QK_K / 16).toInt())).writeBytes(buf, offset + off2.toInt(), value.bsums)
                 }
             }
 
-        public val DTYPE: GgmlDType = GgmlDType.Q8K
+        public val DTYPE: GgmlDType = GgmlDType.Q8k
 
         public val BLCK_SIZE: Int = QK_K
 
@@ -1997,10 +2362,8 @@ public class BlockQ8K(
             if (hasAvx2Fma()) {
                 return vecDotQ8kQ8k(n, xs, ys)
             }
-            return io.github.kotlinmania.candle.quantized.neon
-                .vecDotQ8kQ8k(n, xs, ys)
-            return io.github.kotlinmania.candle.quantized.simd128
-                .vecDotQ8kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.neon.vecDotQ8kQ8k(n, xs, ys)
+            return io.github.kotlinmania.candle.quantized.simd128.vecDotQ8kQ8k(n, xs, ys)
             return BlockQ8K.vecDotUnopt(n, xs, ys)
         }
 
@@ -2022,7 +2385,7 @@ public class BlockQ8K(
             for ((i, y) in ys.mapIndexed { index, item -> Pair(index, item) }) {
                 var max = 0.0f
                 var amax = 0.0f
-                val xs1 = ((xs).slice(i * QK_K until (i + 1) * QK_K))
+                val xs1 = ((xs).subList(i * QK_K, (i + 1) * QK_K))
                 for (x in xs1.iter()) {
                     if (amax < x.abs()) {
                         amax = x.abs()
@@ -2072,7 +2435,8 @@ public class BlockQ8K(
 public val MATMUL_ROW_TILE: Int = 16
 
 // https://github.com/ggml-org/llama.cpp/blob/aa3ee0eb0b80efca126cedf9bcb4fb5864b46ce3/ggml/src/ggml-cpu/ggml-cpu.c#L1205
-public fun <VecDotType, T : GgmlType<T>> matmul(tupleArg0: Triple<Int, Int, Int>, lhs: List<Float>, rhsT: List<T>, dst: MutableList<Float>, vecDot4TFn: (Int, List<T>, List<T>, List<T>, List<T>, List<VecDotType>) -> List<Any?>, vecDot2TFn: (Int, List<T>, List<T>, List<VecDotType>) -> Pair<Float, Float>, vecDotTFn: (Int, List<T>, List<VecDotType>) -> Float): Result<Unit> {
+public fun <VecDotType, T : GgmlType<T, VecDotType>> matmul(tupleArg0: Triple<Int, Int, Int>, lhs: List<Float>, rhsT: List<T>, dst: MutableList<Float>, vecDot4TFn: (Int, List<T>, List<T>, List<T>, List<T>, List<VecDotType>) -> List<Any?>, vecDot2TFn: (Int, List<T>, List<T>, List<VecDotType>) -> Pair<Float, Float>, vecDotTFn: (Int, List<T>, List<VecDotType>) -> Float): Result<Unit> {
+    val (m, k, n) = tupleArg0
     check(T.BLCK_SIZE == T.VecDotType.BLCK_SIZE)
     // Real asserts rather than debug ones: the workers below write `dst` through a raw pointer,
     // so an undersized `dst` would otherwise be written out of bounds instead of panicking.
@@ -2083,197 +2447,194 @@ public fun <VecDotType, T : GgmlType<T>> matmul(tupleArg0: Triple<Int, Int, Int>
     // heap allocation of the quantized LHS.
     // Using u64 ensures sufficient alignment regardless of `T.VecDotType`.
     threadLocal(LHS_SCRATCH, std, cell, RefCell, Vec, std, cell, RefCell, new, Vec, new)
-    val elemSize = sizeOf<VecDotType>(typeLayoutT = ObjectSlotLayout<VecDotType>())
+    val elemSize = sizeOf<VecDotType>(typeLayoutT = UnresolvedTypeLayout<VecDotType>())
     // Required scratch buffer length in u64
     val requiredScratchLen = (m * kInBlocks * elemSize).divCeil(8)
-    return LHS_SCRATCH.with(
-        closure@{ cell ->
-            var scratch = cell.borrowMut()
-            if (scratch.len() < requiredScratchLen) {
-                scratch.resize(requiredScratchLen, 0)
+    return LHS_SCRATCH.with(closure@{ cell ->
+        var scratch = cell.borrowMut()
+        if (scratch.len() < requiredScratchLen) {
+            scratch.resize(requiredScratchLen, 0)
+        }
+        // SAFETY: u64 ensures sufficient alignment. Resize ensures sufficient size.
+        // All elements written before reading.
+        val lhsB: MutableList<VecDotType> = linearMutSliceView(mutPtrFromRustCast(scratch.asMutPtr()), (m * kInBlocks).toInt(), UnresolvedTypeLayout<VecDotType>())
+        // f32, f16, and bf16 support direct copy
+        if (T.DIRECT_COPY) {
+            T.VecDotType.directCopy(lhs, lhsB)
+        } else {
+            for (rowIdx in 0 until m) {
+                val lhsBMut = lhsB.subList(rowIdx * kInBlocks, (rowIdx + 1) * kInBlocks)
+                val lhs1 = ((lhs).subList(rowIdx * k, (rowIdx + 1) * k))
+                T.VecDotType.fromFloat(lhs1, lhsBMut)
             }
-            // SAFETY: u64 ensures sufficient alignment. Resize ensures sufficient size.
-            // All elements written before reading.
-            val lhsB: MutableList<VecDotType> = fromRawPartsMut(mutPtrFromRustCast(scratch.asMutPtr()), m * kInBlocks)
-            // f32, f16, and bf16 support direct copy
-            if (T.DIRECT_COPY) {
-                T.VecDotType.directCopy(lhs, lhsB)
+        }
+        val nQuad = n and 3.inv()
+        val quadsTotal = nQuad / 4
+        val nTail = n - nQuad
+        // 0..=3
+        val pool = barrierPool()
+        val lhsB1: List<VecDotType> = lhsB
+        val dstPtr = dst.asMutPtr().rawAddress.toInt()
+        val lhsRow = { rowIdx1: Int -> ((lhsB1).subList(rowIdx1 * kInBlocks, (rowIdx1 + 1) * kInBlocks)) }
+        // Four dot products of one lhs row against the column quad starting at `col`.
+        // SAFETY (for the raw dst writes below): every (row, column) of dst is written by exactly
+        // one work item, so concurrent workers never touch the same element.
+        val dotQuad =
+            { rowIdx1: Int, col: Int ->
+                val (d0, d1, d2, d3) = vecDot4TFn(k, ((rhsT).subList(col * kInBlocks, (col + 1) * kInBlocks)), ((rhsT).subList((col + 1) * kInBlocks, (col + 2) * kInBlocks)), ((rhsT).subList((col + 2) * kInBlocks, (col + 3) * kInBlocks)), ((rhsT).subList((col + 3) * kInBlocks, (col + 4) * kInBlocks)), lhsRow(rowIdx1))
+                run {
+                    val base = (MutPtr(dstPtr.toLong())).add((rowIdx1 * n + col).toInt(), PrimitiveLayouts.F32)
+                    (PrimitiveLayouts.F32).writeNative((base).rawAddress, d0)
+                    (PrimitiveLayouts.F32).writeNative((base.add(1, PrimitiveLayouts.F32)).rawAddress, d1)
+                    (PrimitiveLayouts.F32).writeNative((base.add(2, PrimitiveLayouts.F32)).rawAddress, d2)
+                    (PrimitiveLayouts.F32).writeNative((base.add(3, PrimitiveLayouts.F32)).rawAddress, d3)
+                }
+            }
+        // The 0..=3 columns left over after the quads.
+        val dotTail =
+            { rowIdx1: Int ->
+                val dstRow = linearMutSliceView((MutPtr(dstPtr.toLong())).add((rowIdx1 * n + nQuad).toInt(), PrimitiveLayouts.F32), nTail.toInt(), PrimitiveLayouts.F32)
+                if (nTail >= 2) {
+                    val col = nQuad
+                    val (d0, d1) = vecDot2TFn(k, ((rhsT).subList(col * kInBlocks, (col + 1) * kInBlocks)), ((rhsT).subList((col + 1) * kInBlocks, (col + 2) * kInBlocks)), lhsRow(rowIdx1))
+                    dstRow[0] = d0
+                    dstRow[1] = d1
+                }
+                if (nTail and 1 == 1) {
+                    val col1 = n - 1
+                    dstRow[nTail - 1] = vecDotTFn(k, ((rhsT).subList(col1 * kInBlocks, (col1 + 1) * kInBlocks)), lhsRow(rowIdx1))
+                }
+            }
+        if (m == 1) {
+            // Decode: a single row, the column quads are split across the pool.
+            val dotRange =
+                { range: IntRange ->
+                    for (quadIdx in range) {
+                        dotQuad(0, quadIdx * 4)
+                    }
+                }
+            if (false && T.DTYPE == GgmlDType.Q6k) {
+                // Compact Q6K GEMV has equal-sized dot products; static ranges
+                // avoid the shared cursor overhead on this short decode path.
+                pool.executeStatic(quadsTotal, dotRange)
             } else {
-                for (rowIdx in 0 until m) {
-                    val lhsBMut = ((lhsB).slice(rowIdx * kInBlocks until (rowIdx + 1) * kInBlocks))
-                    val lhs1 = ((lhs).slice(rowIdx * k until (rowIdx + 1) * k))
-                    T.VecDotType.fromFloat(lhs1, lhsBMut)
+                pool.executeChunked(quadsTotal, dotRange)
+            }
+            dotTail(0)
+            return@closure RustResult.Ok(Unit)
+        }
+        // Prefill: the work items are (row tile, column quad) pairs, row tile major, so that a
+        // worker walking a range of items keeps one tile of quantized lhs rows hot in L1 and
+        // reads each weight quad once per tile instead of once per row.
+        val rowTiles = m.divCeil(MATMUL_ROW_TILE)
+        pool.executeChunked(rowTiles * quadsTotal, { range ->
+            for (item in range) {
+                val rowStart = (item / quadsTotal) * MATMUL_ROW_TILE
+                val rowEnd = m.min(rowStart + MATMUL_ROW_TILE)
+                val col = (item % quadsTotal) * 4
+                for (rowIdx1 in rowStart until rowEnd) {
+                    dotQuad(rowIdx1, col)
                 }
             }
-            val nQuad = n and 3.inv()
-            val quadsTotal = nQuad / 4
-            val nTail = n - nQuad
-            // 0..=3
-            val pool = barrierPool()
-            val lhsB1: List<VecDotType> = lhsB
-            val dstPtr = dst.asMutPtr().toInt()
-            val lhsRow = { rowIdx1: Int -> ((lhsB1).slice(rowIdx1 * kInBlocks until (rowIdx1 + 1) * kInBlocks)) }
-            // Four dot products of one lhs row against the column quad starting at `col`.
-            // SAFETY (for the raw dst writes below): every (row, column) of dst is written by exactly
-            // one work item, so concurrent workers never touch the same element.
-            val dotQuad =
-                { rowIdx1: Int, col: Int ->
-                    val (d0, d1, d2, d3) = vecDot4TFn(k, ((rhsT).slice(col * kInBlocks until (col + 1) * kInBlocks)), ((rhsT).slice((col + 1) * kInBlocks until (col + 2) * kInBlocks)), ((rhsT).slice((col + 2) * kInBlocks until (col + 3) * kInBlocks)), ((rhsT).slice((col + 3) * kInBlocks until (col + 4) * kInBlocks)), lhsRow(rowIdx1))
-                    run {
-                        val base = MutPtr(((MutPtr(dstPtr.toLong()))).rawAddress + ((rowIdx1 * n + col).toLong() * (PrimitiveLayouts.F32).strideBytes))
-                        (PrimitiveLayouts.F32).writeNative((base).rawAddress, d0)
-                        (PrimitiveLayouts.F32).writeNative((MutPtr((base).rawAddress + ((1).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress, d1)
-                        (PrimitiveLayouts.F32).writeNative((MutPtr((base).rawAddress + ((2).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress, d2)
-                        (PrimitiveLayouts.F32).writeNative((MutPtr((base).rawAddress + ((3).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress, d3)
-                    }
-                }
-            // The 0..=3 columns left over after the quads.
-            val dotTail =
-                { rowIdx1: Int ->
-                    val dstRow = fromRawPartsMut(MutPtr(((MutPtr(dstPtr.toLong()))).rawAddress + ((rowIdx1 * n + nQuad).toLong() * (PrimitiveLayouts.F32).strideBytes)), nTail)
-                    if (nTail >= 2) {
-                        val col = nQuad
-                        val (d0, d1) = vecDot2TFn(k, ((rhsT).slice(col * kInBlocks until (col + 1) * kInBlocks)), ((rhsT).slice((col + 1) * kInBlocks until (col + 2) * kInBlocks)), lhsRow(rowIdx1))
-                        dstRow[0] = d0
-                        dstRow[1] = d1
-                    }
-                    if (nTail and 1 == 1) {
-                        val col1 = n - 1
-                        dstRow[nTail - 1] = vecDotTFn(k, ((rhsT).slice(col1 * kInBlocks until (col1 + 1) * kInBlocks)), lhsRow(rowIdx1))
-                    }
-                }
-            if (m == 1) {
-                // Decode: a single row, the column quads are split across the pool.
-                val dotRange =
-                    { range: IntRange ->
-                        for (quadIdx in range) {
-                            dotQuad(0, quadIdx * 4)
-                        }
-                    }
-                if (false && T.DTYPE == GgmlDType.Q6K) {
-                    // Compact Q6K GEMV has equal-sized dot products; static ranges
-                    // avoid the shared cursor overhead on this short decode path.
-                    pool.executeStatic(quadsTotal, dotRange)
-                } else {
-                    pool.executeChunked(quadsTotal, dotRange)
-                }
-                dotTail(0)
-                return@closure Result.Ok(Unit)
-            }
-            // Prefill: the work items are (row tile, column quad) pairs, row tile major, so that a
-            // worker walking a range of items keeps one tile of quantized lhs rows hot in L1 and
-            // reads each weight quad once per tile instead of once per row.
-            val rowTiles = m.divCeil(MATMUL_ROW_TILE)
-            pool.executeChunked(rowTiles * quadsTotal, { range ->
-                for (item in range) {
-                    val rowStart = (item / quadsTotal) * MATMUL_ROW_TILE
-                    val rowEnd = m.min(rowStart + MATMUL_ROW_TILE)
-                    val col = (item % quadsTotal) * 4
-                    for (rowIdx1 in rowStart until rowEnd) {
-                        dotQuad(rowIdx1, col)
-                    }
+        })
+        if (nTail > 0) {
+            pool.executeChunked(m, { rows ->
+                for (rowIdx1 in rows) {
+                    dotTail(rowIdx1)
                 }
             })
-            if (nTail > 0) {
-                pool.executeChunked(m, { rows ->
-                    for (rowIdx1 in rows) {
-                        dotTail(rowIdx1)
-                    }
-                })
-            }
-            Result.Ok(Unit)
-        },
-    )
+        }
+        RustResult.Ok(Unit)
+    })
 }
 
-internal fun matmulQ4kX8(tupleArg0: Triple<Int, Int, Int>, lhs: List<Float>, repacked: List<BlockQ4Kx8>, dst: MutableList<Float>): Result<Unit> {
+public fun matmulQ4kX8(tupleArg0: Triple<Int, Int, Int>, lhs: List<Float>, repacked: List<BlockQ4Kx8>, dst: MutableList<Float>): Result<Unit> {
+    val (m, k, n) = tupleArg0
     check(n.isMultipleOf(8))
     val kInBlocks = k / QK_K
     val nGroups = n / 8
     threadLocal(LHS_SCRATCH, std, cell, RefCell, Vec, std, cell, RefCell, new, Vec, new)
     val elemSize = sizeOf<BlockQ8K>(typeLayoutT = BlockQ8K.typeLayout())
     val requiredLen = (m * kInBlocks * elemSize).divCeil(8)
-    return LHS_SCRATCH.with(
-        closure1@{ cell ->
-            var scratch = cell.borrowMut()
-            if (scratch.len() < requiredLen) {
-                scratch.resize(requiredLen, 0)
-            }
-            val lhsB: MutableList<BlockQ8K> = fromRawPartsMut(mutPtrFromRustCast(scratch.asMutPtr()), m * kInBlocks)
-            for (rowIdx in 0 until m) {
-                val lhsRow = ((lhs).slice(rowIdx * k until (rowIdx + 1) * k))
-                val lhsBMut = ((lhsB).slice(rowIdx * kInBlocks until (rowIdx + 1) * kInBlocks))
-                BlockQ8K.fromFloat(lhsRow, lhsBMut)
-            }
-            val pool = barrierPool()
-            val lhsB1: List<BlockQ8K> = lhsB
-            val repackedPtr = repacked.asPtr().toInt()
-            val x8BlockBytes = sizeOf<BlockQ4Kx8>(typeLayoutT = ObjectSlotLayout<BlockQ4Kx8>())
-            // equal-sized gemv units: a static split skips the shared cursor, which costs
-            // several us per small decode matmul
-            if (m == 1) {
-                val lhsRowPtr = lhsB1.asPtr().toInt()
-                val dstRowPtr = dst.asMutPtr().toInt()
-                pool.executeStatic(nGroups, { range ->
-                    val lhsRow1: List<BlockQ8K> = fromRawParts(ConstPtr(lhsRowPtr.toLong()), kInBlocks)
-                    val dstPtr = MutPtr(dstRowPtr.toLong())
-                    for (g in range) {
-                        val xs = fromRawParts(ConstPtr((repackedPtr + g * kInBlocks * x8BlockBytes).toLong()), kInBlocks)
-                        val results = vecDot8Q4kQ8k(k, xs, lhsRow1)
-                        run {
-                            copyNonoverlapping(results.asPtr(), MutPtr((dstPtr).rawAddress + ((g * 8).toLong() * (PrimitiveLayouts.F32).strideBytes)), 8)
-                        }
+    return LHS_SCRATCH.with(closure1@{ cell ->
+        var scratch = cell.borrowMut()
+        if (scratch.len() < requiredLen) {
+            scratch.resize(requiredLen, 0)
+        }
+        val lhsB: MutableList<BlockQ8K> = linearMutSliceView(mutPtrFromRustCast(scratch.asMutPtr()), (m * kInBlocks).toInt(), BlockQ8K.typeLayout())
+        for (rowIdx in 0 until m) {
+            val lhsRow = ((lhs).subList(rowIdx * k, (rowIdx + 1) * k))
+            val lhsBMut = lhsB.subList(rowIdx * kInBlocks, (rowIdx + 1) * kInBlocks)
+            BlockQ8K.fromFloat(lhsRow, lhsBMut)
+        }
+        val pool = barrierPool()
+        val lhsB1: List<BlockQ8K> = lhsB
+        val repackedPtr = repacked.asPtr().rawAddress.toInt()
+        val x8BlockBytes = sizeOf<BlockQ4Kx8>(typeLayoutT = UnresolvedTypeLayout<BlockQ4Kx8>())
+        // equal-sized gemv units: a static split skips the shared cursor, which costs
+        // several us per small decode matmul
+        if (m == 1) {
+            val lhsRowPtr = lhsB1.asPtr().rawAddress.toInt()
+            val dstRowPtr = dst.asMutPtr().rawAddress.toInt()
+            pool.executeStatic(nGroups, { range ->
+                val lhsRow1: List<BlockQ8K> = linearSliceView(ConstPtr(lhsRowPtr.toLong()), kInBlocks.toInt(), BlockQ8K.typeLayout())
+                val dstPtr = MutPtr(dstRowPtr.toLong())
+                for (g in range) {
+                    val xs = linearSliceView(ConstPtr((repackedPtr + g * kInBlocks * x8BlockBytes).toLong()), kInBlocks.toInt(), UnresolvedTypeLayout<BlockQ4Kx8>())
+                    val results = vecDot8Q4kQ8k(k, xs, lhsRow1)
+                    run {
+                        copyNonoverlapping(results.asPtr(), dstPtr.add((g * 8).toInt(), PrimitiveLayouts.F32), 8)
                     }
-                })
-                return@closure1 Result.Ok(Unit)
-            }
-            for (rowIdx1 in 0 until m) {
-                val lhsRow1 = ((lhsB1).slice(rowIdx1 * kInBlocks until (rowIdx1 + 1) * kInBlocks))
-                val lhsRowPtr1 = lhsRow1.asPtr().toInt()
-                val dstRowPtr1 = ((dst).slice(rowIdx1 * n until (rowIdx1 + 1) * n)).asMutPtr().toInt()
-                pool.executeStatic(nGroups, { range ->
-                    val lhsRow2: List<BlockQ8K> = fromRawParts(ConstPtr(lhsRowPtr1.toLong()), kInBlocks)
-                    val dstPtr = MutPtr(dstRowPtr1.toLong())
-                    for (g in range) {
-                        val xs = fromRawParts(ConstPtr((repackedPtr + g * kInBlocks * x8BlockBytes).toLong()), kInBlocks)
-                        val results = vecDot8Q4kQ8k(k, xs, lhsRow2)
-                        run {
-                            copyNonoverlapping(results.asPtr(), MutPtr((dstPtr).rawAddress + ((g * 8).toLong() * (PrimitiveLayouts.F32).strideBytes)), 8)
-                        }
+                }
+            })
+            return@closure1 RustResult.Ok(Unit)
+        }
+        for (rowIdx1 in 0 until m) {
+            val lhsRow1 = ((lhsB1).subList(rowIdx1 * kInBlocks, (rowIdx1 + 1) * kInBlocks))
+            val lhsRowPtr1 = lhsRow1.asPtr().rawAddress.toInt()
+            val dstRowPtr1 = ((dst).subList(rowIdx1 * n, (rowIdx1 + 1) * n)).asMutPtr().rawAddress.toInt()
+            pool.executeStatic(nGroups, { range ->
+                val lhsRow2: List<BlockQ8K> = linearSliceView(ConstPtr(lhsRowPtr1.toLong()), kInBlocks.toInt(), BlockQ8K.typeLayout())
+                val dstPtr = MutPtr(dstRowPtr1.toLong())
+                for (g in range) {
+                    val xs = linearSliceView(ConstPtr((repackedPtr + g * kInBlocks * x8BlockBytes).toLong()), kInBlocks.toInt(), UnresolvedTypeLayout<BlockQ4Kx8>())
+                    val results = vecDot8Q4kQ8k(k, xs, lhsRow2)
+                    run {
+                        copyNonoverlapping(results.asPtr(), dstPtr.add((g * 8).toInt(), PrimitiveLayouts.F32), 8)
                     }
-                })
-            }
-            Result.Ok(Unit)
-        },
-    )
+                }
+            })
+        }
+        RustResult.Ok(Unit)
+    })
 }
 
-public fun <VecDotType, T : GgmlType<T>> matmulF16(mkn: Triple<Int, Int, Int>, lhs: List<F16>, rhsT: List<T>, dst: MutableList<F16>, vecDotTFn: (Int, List<T>, List<VecDotType>) -> Float): Result<Unit> {
+public fun <VecDotType, T : GgmlType<T, VecDotType>> matmulF16(mkn: Triple<Int, Int, Int>, lhs: List<F16>, rhsT: List<T>, dst: MutableList<F16>, vecDotTFn: (Int, List<T>, List<VecDotType>) -> Float): Result<Unit> {
     val dst1 = dst
     val (m, k, n) = mkn
     if (m * k != lhs.size) {
-        bail("unexpected lhs length {} {mkn:?}", lhs.size)
+        return RustResult.Err(Error.Msg("unexpected lhs length ${lhs.size} $mkn".into()).bt())
     }
     val kInLhsBlocks = k.divCeil(T.BLCK_SIZE)
     val kInRhsBlocks = k.divCeil(T.VecDotType.BLCK_SIZE)
-    val lhsB = mutableListOf(T.VecDotType.zeros(), m * kInLhsBlocks)
+    val lhsB = run { val repeatElem2 = T.VecDotType.zeros(); MutableList(m * kInLhsBlocks) { repeatElem2 } }
     for (rowIdx in 0 until m) {
-        val lhsB1 = ((lhsB).slice(rowIdx * kInLhsBlocks until (rowIdx + 1) * kInLhsBlocks))
-        val lhs1 = ((lhs).slice(rowIdx * k until (rowIdx + 1) * k))
+        val lhsB1 = lhsB.subList(rowIdx * kInLhsBlocks, (rowIdx + 1) * kInLhsBlocks)
+        val lhs1 = ((lhs).subList(rowIdx * k, (rowIdx + 1) * k))
         val lhsF32: Vec = lhs1.iter().map({ x -> x.toF32() }).collect()
         T.VecDotType.fromFloat(lhsF32, lhsB1)
     }
     val lhsB2 = lhsB.asSlice()
     for (rowIdx1 in 0 until m) {
-        val lhsRow = ((lhsB2).slice(rowIdx1 * kInLhsBlocks until (rowIdx1 + 1) * kInLhsBlocks))
-        val dstRow = ((dst1).slice(rowIdx1 * n until (rowIdx1 + 1) * n))
+        val lhsRow = ((lhsB2).subList(rowIdx1 * kInLhsBlocks, (rowIdx1 + 1) * kInLhsBlocks))
+        val dstRow = dst1.subList(rowIdx1 * n, (rowIdx1 + 1) * n)
         for ((colIdx, dst2) in dstRow.mapIndexed { index, item -> Pair(index, item) }) {
-            val rhsCol = ((rhsT).slice(colIdx * kInRhsBlocks until (colIdx + 1) * kInRhsBlocks))
+            val rhsCol = ((rhsT).subList(colIdx * kInRhsBlocks, (colIdx + 1) * kInRhsBlocks))
             val value = vecDotTFn(k, rhsCol, lhsRow)
             dst2 = F16.fromF32(value)
         }
     }
-    return Result.Ok(Unit)
+    return RustResult.Ok<Unit, Error>(Unit)
 }
 
 public val DTYPE: GgmlDType = GgmlDType.F32
@@ -2282,7 +2643,7 @@ public val BLCK_SIZE: Int = 1
 
 public val DIRECT_COPY: Boolean = true
 
-public fun ggmlTypeVecDotFloat(n: ULong, xs: List<Float>, ys: List<Float>): Float = Float.vecDotUnopt(n, xs, ys)
+public fun ggmlTypeVecDotFloat(n: Int, xs: List<Float>, ys: List<Float>): Float = Float.vecDotUnopt(n, xs, ys)
 
 public fun ggmlTypeVecDotUnoptFloat(n: Int, xs: List<Float>, ys: List<Float>): Float {
     check(xs.size >= n) { "size mismatch xs ${xs.size} < $n" }
@@ -2294,12 +2655,12 @@ public fun ggmlTypeVecDotUnoptFloat(n: Int, xs: List<Float>, ys: List<Float>): F
 
 public fun ggmlTypeFromFloatFloat(xs: List<Float>, ys: MutableList<Float>) {
     check(xs.size == ys.size)
-    ys.copyFromSlice(xs)
+    run { val dstTmp3 = ys; val srcTmp3 = xs; for (idxTmp3 in srcTmp3.indices) dstTmp3[idxTmp3] = srcTmp3[idxTmp3] }
 }
 
 public fun ggmlTypeToFloatFloat(xs: List<Float>, ys: MutableList<Float>) {
     check(xs.size == ys.size)
-    ys.copyFromSlice(xs)
+    run { val dstTmp4 = ys; val srcTmp4 = xs; for (idxTmp4 in srcTmp4.indices) dstTmp4[idxTmp4] = srcTmp4[idxTmp4] }
 }
 
 public fun ggmlTypeDirectCopyFloat(xs: List<Float>, ys: MutableList<Float>) {
@@ -2312,7 +2673,7 @@ public val BLCK_SIZE1: Int = 1
 
 public val DIRECT_COPY1: Boolean = true
 
-public fun ggmlTypeVecDotF16(n: ULong, xs: List<F16>, ys: List<F16>): Float = F16.vecDotUnopt(n, xs, ys)
+public fun ggmlTypeVecDotF16(n: Int, xs: List<F16>, ys: List<F16>): Float = F16.vecDotUnopt(n, xs, ys)
 
 public fun ggmlTypeVecDotUnoptF16(n: Int, xs: List<F16>, ys: List<F16>): Float {
     check(xs.size >= n) { "size mismatch xs ${xs.size} < $n" }
@@ -2336,13 +2697,13 @@ public fun ggmlTypeDirectCopyF16(xs: List<Float>, ys: MutableList<F16>) {
     F16.fromFloat(xs, ys)
 }
 
-public val DTYPE2: GgmlDType = GgmlDType.BF16
+public val DTYPE2: GgmlDType = GgmlDType.Bf16
 
 public val BLCK_SIZE2: Int = 1
 
 public val DIRECT_COPY2: Boolean = true
 
-public fun ggmlTypeVecDotBf16(n: ULong, xs: List<Bf16>, ys: List<Bf16>): Float = Bf16.vecDotUnopt(n, xs, ys)
+public fun ggmlTypeVecDotBf16(n: Int, xs: List<Bf16>, ys: List<Bf16>): Float = Bf16.vecDotUnopt(n, xs, ys)
 
 public fun ggmlTypeVecDotUnoptBf16(n: Int, xs: List<Bf16>, ys: List<Bf16>): Float {
     check(xs.size >= n) { "size mismatch xs ${xs.size} < $n" }

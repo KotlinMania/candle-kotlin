@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlin.ExperimentalUnsignedTypes::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalUnsignedTypes::class)
 
 package io.github.kotlinmania.candle.mkl
 
@@ -29,10 +29,11 @@ import io.github.kotlinmania.candle.mkl.cinterop.candleMklVsSin
 import io.github.kotlinmania.candle.mkl.cinterop.candleMklVsSqrt
 import io.github.kotlinmania.candle.mkl.cinterop.candleMklVsSub
 import io.github.kotlinmania.candle.mkl.cinterop.candleMklVsTanh
-import io.github.kotlinmania.libc.CInt
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CInt
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toCPointer
 
 public actual fun vsTanh(n: CInt, a: ConstPtr, y: MutPtr) {

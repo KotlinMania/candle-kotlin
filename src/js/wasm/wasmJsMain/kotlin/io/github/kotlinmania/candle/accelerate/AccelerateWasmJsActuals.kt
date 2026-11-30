@@ -1,9 +1,9 @@
-@file:OptIn(kotlin.ExperimentalUnsignedTypes::class, kotlin.js.ExperimentalWasmJsInterop::class)
+@file:OptIn(ExperimentalUnsignedTypes::class, ExperimentalWasmJsInterop::class)
 
 package io.github.kotlinmania.candle.accelerate
 
-import io.github.kotlinmania.libc.CLong
-import io.github.kotlinmania.libc.CUlong
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CLong
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CUlong
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
 
@@ -204,7 +204,7 @@ public actual fun vvtanh(dst: MutPtr, src: ConstPtr, len: ConstPtr) {
 
 public actual fun vDspVaddD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVaddD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVaddD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -212,7 +212,7 @@ public actual fun vDspVaddD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: C
 
 public actual fun vDspVadd(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVadd(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVadd(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -220,7 +220,7 @@ public actual fun vDspVadd(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CL
 
 public actual fun vDspVsubD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVsubD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVsubD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -228,7 +228,7 @@ public actual fun vDspVsubD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: C
 
 public actual fun vDspVsub(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVsub(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVsub(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -236,7 +236,7 @@ public actual fun vDspVsub(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CL
 
 public actual fun vDspVmulD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVmulD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVmulD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -244,7 +244,7 @@ public actual fun vDspVmulD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: C
 
 public actual fun vDspVmul(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVmul(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVmul(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -252,7 +252,7 @@ public actual fun vDspVmul(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CL
 
 public actual fun vDspVdivD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVdivD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVdivD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -260,7 +260,7 @@ public actual fun vDspVdivD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: C
 
 public actual fun vDspVdiv(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVdiv(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVdiv(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -268,7 +268,7 @@ public actual fun vDspVdiv(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CL
 
 public actual fun vDspVminD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVminD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVminD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -276,7 +276,7 @@ public actual fun vDspVminD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: C
 
 public actual fun vDspVmin(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVmin(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVmin(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -284,7 +284,7 @@ public actual fun vDspVmin(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CL
 
 public actual fun vDspVmaxD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVmaxD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVmaxD(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }
@@ -292,7 +292,7 @@ public actual fun vDspVmaxD(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: C
 
 public actual fun vDspVmax(arg0: ConstPtr, arg1: CLong, arg2: ConstPtr, arg3: CLong, arg4: MutPtr, arg5: CLong, arg6: CUlong) {
     if (accelerateNapiAvailable) {
-        wasmCandleAccelerateVDspVmax(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toString())
+        wasmCandleAccelerateVDspVmax(arg0.rawAddress.toString(), arg1.toString(), arg2.rawAddress.toString(), arg3.toString(), arg4.rawAddress.toString(), arg5.toString(), arg6.toLong().toString())
     } else {
         throw UnsupportedOperationException("Native FFI addon is not available")
     }

@@ -4,19 +4,28 @@
 package io.github.kotlinmania.candle.quantized.utils
 
 import io.github.kotlinmania.candle.quantized.kquants.GgmlType
+import io.github.kotlinmania.rustlang.core.cmp.clamp
+import io.github.kotlinmania.rustlang.core.cmp.max
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.intrinsics.kmFabsf32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmPowif32
+import io.github.kotlinmania.rustlang.core.intrinsics.kmRoundf32
 import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
-import io.github.kotlinmania.rustlang.core.result.unwrapOr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.add
+import io.github.kotlinmania.rustlang.core.ptr.constptr.isNull
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.isNull
 
-internal fun nearestInt(v: Float): Int = v.round().toInt()
+public fun nearestInt(v: Float): Int = kmRoundf32(v).toInt()
 
 /**
  * Validates that the input and output are the right size and returns an iterator which maps each
  * input region `xs` to its corresponding output block in `ys`. Each output region is guaranteed
  * to be `T.BLCK_SIZE` long.
  */
-internal fun <VecDotType, T : GgmlType> groupForQuantization(xs: List<Float>, ys: MutableList<T>): List<Pair<T, List<Float>>> {
+public fun <VecDotType, T : GgmlType<T, VecDotType>> groupForQuantization(xs: List<Float>, ys: MutableList<T>): List<Pair<T, List<Float>>> {
     val blockSize = T.BLCK_SIZE
     val expectedBlocks = xs.size / blockSize
     val actualBlocks = ys.size
@@ -30,7 +39,7 @@ internal fun <VecDotType, T : GgmlType> groupForQuantization(xs: List<Float>, ys
  * input block `xs` to its corresponding output region in `ys`. Each output region is guaranteed
  * to be `T.BLCK_SIZE` long.
  */
-internal fun <VecDotType, T : GgmlType> groupForDequantization(xs: List<T>, ys: MutableList<Float>): List<Pair<T, MutableList<Float>>> {
+public fun <VecDotType, T : GgmlType<T, VecDotType>> groupForDequantization(xs: List<T>, ys: MutableList<Float>): List<Pair<T, MutableList<Float>>> {
     val blockSize = T.BLCK_SIZE
     val actualOutputLen = ys.size
     val expectedOutputLen = xs.size * blockSize
@@ -40,7 +49,7 @@ internal fun <VecDotType, T : GgmlType> groupForDequantization(xs: List<T>, ys: 
     return (xs.zip(ys.chunksExactMut(blockSize))).toMutableList()
 }
 
-internal fun getScaleMinK4(j: Int, q: List<UByte>): Pair<UByte, UByte> =
+public fun getScaleMinK4(j: Int, q: List<UByte>): Pair<UByte, UByte> =
     if (j < 4) {
         val d = q[j] and 63u.toUByte()
         val m = q[j + 4] and 63u.toUByte()
@@ -51,12 +60,12 @@ internal fun getScaleMinK4(j: Int, q: List<UByte>): Pair<UByte, UByte> =
         Pair(d1, m1)
     }
 
-internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: Int, qw: ConstPtr): Float {
+public fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: Int, qw: ConstPtr): Float {
     var max = 0.0f
     var amax = 0.0f
     for (i in 0 until n) {
-        val x1 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
-        val ax = x1.abs()
+        val x1 = (PrimitiveLayouts.F32).readNative((x.add(i.toInt(), PrimitiveLayouts.F32)).rawAddress)
+        val ax = kmFabsf32(x1)
         if (ax > amax) {
             amax = ax
             max = x1
@@ -65,16 +74,16 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
     if (amax == 0.0) {
         // all zero
         for (i1 in 0 until n) {
-            (PrimitiveLayouts.I8).writeNative((MutPtr((ls).rawAddress + ((i1).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress, 0)
+            (PrimitiveLayouts.I8).writeNative((ls.add(i1.toInt(), PrimitiveLayouts.I8)).rawAddress, 0)
         }
         return 0.0f
     }
     var iscale = -(nmax.toFloat()) / max
     if (rmseType == 0) {
         for (i2 in 0 until n) {
-            val x2 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i2).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+            val x2 = (PrimitiveLayouts.F32).readNative((x.add(i2.toInt(), PrimitiveLayouts.F32)).rawAddress)
             val l = nearestInt(iscale * x2)
-            (PrimitiveLayouts.I8).writeNative((MutPtr((ls).rawAddress + ((i2).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress, (nmax + l.clamp(-nmax, nmax - 1)).toByte())
+            (PrimitiveLayouts.I8).writeNative((ls.add(i2.toInt(), PrimitiveLayouts.I8)).rawAddress, (nmax + l.clamp(-nmax, nmax - 1)).toByte())
         }
         return 1.0f / iscale
     }
@@ -82,13 +91,13 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
     var sumlx = 0.0f
     var suml2 = 0.0f
     for (i3 in 0 until n) {
-        val x3 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i3).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+        val x3 = (PrimitiveLayouts.F32).readNative((x.add(i3.toInt(), PrimitiveLayouts.F32)).rawAddress)
         val l1 = nearestInt(iscale * x3)
         val l2 = l1.clamp(-nmax, nmax - 1)
-        (PrimitiveLayouts.I8).writeNative((MutPtr((ls).rawAddress + ((i3).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress, (l2 + nmax).toByte())
+        (PrimitiveLayouts.I8).writeNative((ls.add(i3.toInt(), PrimitiveLayouts.I8)).rawAddress, (l2 + nmax).toByte())
         val w =
-            if (!((qw).rawAddress == 0L)) {
-                (PrimitiveLayouts.F32).readNative((ConstPtr((qw).rawAddress + ((i3).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+            if (!qw.isNull()) {
+                (PrimitiveLayouts.F32).readNative((qw.add(i3.toInt(), PrimitiveLayouts.F32)).rawAddress)
             } else if (weightType == 1) {
                 x3 * x3
             } else {
@@ -106,15 +115,15 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
         var sl2 = 0.0f
         var changed = false
         for (i4 in 0 until n) {
-            val x4 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i4).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+            val x4 = (PrimitiveLayouts.F32).readNative((x.add(i4.toInt(), PrimitiveLayouts.F32)).rawAddress)
             val l4 = nearestInt(iscale1 * x4)
             val l5 = l4.clamp(-nmax, nmax - 1)
-            if (l5 + nmax != (PrimitiveLayouts.I8).readNative((MutPtr((ls).rawAddress + ((i4).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress).toInt()) {
+            if (l5 + nmax != (PrimitiveLayouts.I8).readNative((ls.add(i4.toInt(), PrimitiveLayouts.I8)).rawAddress).toInt()) {
                 changed = true
             }
             val w1 =
-                if (!((qw).rawAddress == 0L)) {
-                    (PrimitiveLayouts.F32).readNative((ConstPtr((qw).rawAddress + ((i4).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+                if (!qw.isNull()) {
+                    (PrimitiveLayouts.F32).readNative((qw.add(i4.toInt(), PrimitiveLayouts.F32)).rawAddress)
                 } else if (weightType == 1) {
                     x4 * x4
                 } else {
@@ -128,9 +137,9 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
             break
         }
         for (i5 in 0 until n) {
-            val x5 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i5).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+            val x5 = (PrimitiveLayouts.F32).readNative((x.add(i5.toInt(), PrimitiveLayouts.F32)).rawAddress)
             val l7 = nearestInt(iscale1 * x5)
-            (PrimitiveLayouts.I8).writeNative((MutPtr((ls).rawAddress + ((i5).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress, (nmax + l7.clamp(-nmax, nmax - 1)).toByte())
+            (PrimitiveLayouts.I8).writeNative((ls.add(i5.toInt(), PrimitiveLayouts.I8)).rawAddress, (nmax + l7.clamp(-nmax, nmax - 1)).toByte())
         }
         sumlx = slx
         suml2 = sl2
@@ -140,16 +149,16 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
     for (itry1 in 0 until 5) {
         var nChanged = 0
         for (i6 in 0 until n) {
-            val x6 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i6).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+            val x6 = (PrimitiveLayouts.F32).readNative((x.add(i6.toInt(), PrimitiveLayouts.F32)).rawAddress)
             val w2 =
-                if (!((qw).rawAddress == 0L)) {
-                    (PrimitiveLayouts.F32).readNative((ConstPtr((qw).rawAddress + ((i6).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+                if (!qw.isNull()) {
+                    (PrimitiveLayouts.F32).readNative((qw.add(i6.toInt(), PrimitiveLayouts.F32)).rawAddress)
                 } else if (weightType == 1) {
                     x6 * x6
                 } else {
                     1.0
                 }
-            val l8 = (PrimitiveLayouts.I8).readNative((MutPtr((ls).rawAddress + ((i6).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress).toInt() - nmax
+            val l8 = (PrimitiveLayouts.I8).readNative((ls.add(i6.toInt(), PrimitiveLayouts.I8)).rawAddress).toInt() - nmax
             var slx1 = sumlx - w2 * x6 * l8.toFloat()
             if (slx1 > 0.0f) {
                 var sl21 = suml2 - w2 * l8.toFloat() * l8.toFloat()
@@ -159,7 +168,7 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
                     slx1 += w2 * x6 * newL1.toFloat()
                     sl21 += w2 * newL1.toFloat() * newL1.toFloat()
                     if (sl21 > 0.0f && slx1 * slx1 * suml2 > sumlx * sumlx * sl21) {
-                        (PrimitiveLayouts.I8).writeNative((MutPtr((ls).rawAddress + ((i6).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress, (nmax + newL1).toByte())
+                        (PrimitiveLayouts.I8).writeNative((ls.add(i6.toInt(), PrimitiveLayouts.I8)).rawAddress, (nmax + newL1).toByte())
                         sumlx = slx1
                         suml2 = sl21
                         scale = sumlx / suml2
@@ -184,12 +193,12 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
         var sumlx1 = 0.0
         var suml21 = 0.0
         for (i7 in 0 until n) {
-            val x7 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i7).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+            val x7 = (PrimitiveLayouts.F32).readNative((x.add(i7.toInt(), PrimitiveLayouts.F32)).rawAddress)
             val l9 = nearestInt(iscale * x7)
             val l10 = l9.clamp(-nmax, nmax - 1)
             val w3 =
-                if (!((qw).rawAddress == 0L)) {
-                    (PrimitiveLayouts.F32).readNative((ConstPtr((qw).rawAddress + ((i7).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+                if (!qw.isNull()) {
+                    (PrimitiveLayouts.F32).readNative((qw.add(i7.toInt(), PrimitiveLayouts.F32)).rawAddress)
                 } else if (weightType == 1) {
                     x7 * x7
                 } else {
@@ -201,9 +210,9 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
         }
         if (suml21 > 0.0 && sumlx1 * sumlx1 > best * suml21) {
             for (i8 in 0 until n) {
-                val x8 = (PrimitiveLayouts.F32).readNative((ConstPtr((x).rawAddress + ((i8).toLong() * (PrimitiveLayouts.F32).strideBytes))).rawAddress)
+                val x8 = (PrimitiveLayouts.F32).readNative((x.add(i8.toInt(), PrimitiveLayouts.F32)).rawAddress)
                 val l12 = nearestInt(iscale * x8)
-                (PrimitiveLayouts.I8).writeNative((MutPtr((ls).rawAddress + ((i8).toLong() * (PrimitiveLayouts.I8).strideBytes))).rawAddress, (nmax + l12.clamp(-nmax, nmax - 1)).toByte())
+                (PrimitiveLayouts.I8).writeNative((ls.add(i8.toInt(), PrimitiveLayouts.I8)).rawAddress, (nmax + l12.clamp(-nmax, nmax - 1)).toByte())
             }
             scale = sumlx1 / suml21
             best = scale * sumlx1
@@ -213,16 +222,11 @@ internal fun makeQxQuants(n: Int, nmax: Int, x: ConstPtr, ls: MutPtr, rmseType: 
 }
 
 // https://github.com/ggerganov/llama.cpp/blob/8183159cf3def112f6d1fe94815fce70e1bffa12/kQuants.c#L224
-internal fun makeQkx1Quants(nmax: Int, ntry: Int, x: List<Float>): Pair<Float, Float> {
+public fun makeQkx1Quants(nmax: Int, ntry: Int, x: List<Float>): Pair<Float, Float> {
     val n = x.size
-    val l = mutableListOf(0, n)
+    val l = MutableList(n) { 0 }
     // Get min/max
-    val min =
-        x
-            .iter()
-            .take(n)
-            .minBy({ a, b -> a.totalCmp(b) })
-            .unwrapOr(x[0])
+    val min = x.iter().take(n).minBy({ a, b -> a.totalCmp(b) }).unwrapOr(x[0])
     val max = x.iter().maxBy({ a, b -> a.totalCmp(b) }).unwrapOr(x[0])
     // If min == max, all values are the same => nothing to do here
     if (max == min) {
@@ -262,9 +266,9 @@ internal fun makeQkx1Quants(nmax: Int, ntry: Int, x: List<Float>): Pair<Float, F
 }
 
 // https://github.com/ggerganov/llama.cpp/blob/8183159cf3def112f6d1fe94815fce70e1bffa12/kQuants.c#L165
-internal fun makeQ3Quants(x: List<Float>, nmax: Int, doRmse: Boolean): Float {
+public fun makeQ3Quants(x: List<Float>, nmax: Int, doRmse: Boolean): Float {
     val n = x.size
-    val l = mutableListOf(0, n)
+    val l = MutableList(n) { 0 }
     var max = 0.0
     var amax = 0.0
     for (xi in x.iter().take(n)) {
@@ -282,7 +286,7 @@ internal fun makeQ3Quants(x: List<Float>, nmax: Int, doRmse: Boolean): Float {
         var sumlx = 0.0
         var suml2 = 0.0
         for (i in 0 until n) {
-            val li = (iscale * x[i]).round().toInt()
+            val li = kmRoundf32((iscale * x[i])).toInt()
             val li1 = li.clamp(-nmax, nmax - 1)
             l[i] = li1.toByte()
             val w = x[i] * x[i]
@@ -296,7 +300,7 @@ internal fun makeQ3Quants(x: List<Float>, nmax: Int, doRmse: Boolean): Float {
                 var slx = sumlx - w1 * x[i1] * l[i1].toFloat()
                 if (slx > 0.0f) {
                     var sl2 = suml2 - w1 * (l[i1].toInt() * l[i1].toInt()).toFloat()
-                    var newL = (x[i1] * sl2 / slx).round().toInt()
+                    var newL = kmRoundf32((x[i1] * sl2 / slx)).toInt()
                     newL = newL.clamp(-nmax, nmax - 1)
                     if (newL != l[i1].toInt()) {
                         slx += w1 * x[i1] * newL.toFloat()
@@ -314,14 +318,14 @@ internal fun makeQ3Quants(x: List<Float>, nmax: Int, doRmse: Boolean): Float {
                 break
             }
         }
-        for (li2 in ArrayDeque(l)) {
-            li2 += nmax.toByte()
+        for (idx in l.indices) {
+            l[idx] += nmax.toByte()
         }
         return sumlx / suml2
     }
     for (i2 in 0 until n) {
-        val li3 = (iscale * x[i2]).round().toInt()
-        l[i2] = (li3.clamp(-nmax, nmax - 1) + nmax).toByte()
+        val li2 = kmRoundf32((iscale * x[i2])).toInt()
+        l[i2] = (li2.clamp(-nmax, nmax - 1) + nmax).toByte()
     }
     return 1.0f / iscale
 }
@@ -331,7 +335,7 @@ internal fun makeQ3Quants(x: List<Float>, nmax: Int, doRmse: Boolean): Float {
 /**
  * (scale, min)
  */
-internal fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rmin: Float, rdelta: Float, nstep: Int, useMad: Boolean): Pair<Float, Float> {
+public fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rmin: Float, rdelta: Float, nstep: Int, useMad: Boolean): Pair<Float, Float> {
     val n = x.size
     val l: UByteArray = UByteArray(32) { 0u.toUByte() }
     val lAux: UByteArray = UByteArray(32) { 0u.toUByte() }
@@ -379,7 +383,7 @@ internal fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rm
         val diff = scale * (lVal.toFloat()) + minVal - x[i1]
         val diff1 =
             if (useMad) {
-                diff.abs()
+                kmFabsf32(diff)
             } else {
                 diff * diff
             }
@@ -411,7 +415,7 @@ internal fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rm
                     }
                 }
             sumL += w6 * lVal1.toFloat()
-            sumL2 += w6 * (lVal1.toFloat()).powi(2)
+            sumL2 += w6 * kmPowif32((lVal1.toFloat()), 2)
             sumXl += w6 * lVal1.toFloat() * x[i2]
         }
         val d = sumW * sumL2 - sumL * sumL
@@ -427,7 +431,7 @@ internal fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rm
                 val diff2 = thisScale * (lAux[i3].toFloat()) + thisMin - x[i3]
                 val diff3 =
                     if (useMad) {
-                        diff2.abs()
+                        kmFabsf32(diff2)
                     } else {
                         diff2 * diff2
                     }
@@ -442,7 +446,7 @@ internal fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rm
                 mad += w8 * diff3
             }
             if (mad < bestMad) {
-                l.copyFromSlice(lAux)
+                lAux.copyInto(l)
                 bestMad = mad
                 scale = thisScale
                 minVal = thisMin
@@ -453,13 +457,13 @@ internal fun makeQkx3Quants(nmax: Int, x: List<Float>, weights: List<Float>?, rm
 }
 
 // https://github.com/ggerganov/llama.cpp/blob/678d7994f4da0af3d29046be99950ac999ee9762/ggml/src/ggml-quants.c#L827
-internal fun makeQpQuants(n: Int, nmax: UByte, x: List<Float>, l: MutableList<UByte>, quantWeights: List<Float>): Float {
+public fun makeQpQuants(n: Int, nmax: UByte, x: List<Float>, l: MutableList<UByte>, quantWeights: List<Float>): Float {
     check(x.size == n)
     check(l.size == n)
     check(quantWeights.size == n)
     val max = x.iter().copied().fold(0.0, Float::max)
     if (max == 0.0) {
-        l.forEach({ li -> li = 0 })
+        l.forEach({ li -> li = 0u.toUByte() })
         return 0.0f
     }
     var iscale = nmax.toFloat() / max
@@ -468,13 +472,11 @@ internal fun makeQpQuants(n: Int, nmax: UByte, x: List<Float>, l: MutableList<UB
     }
     val scale = 1.0f / iscale
     var bestMse =
-        ((x.zip(l)).zip(quantWeights))
-            .map({ (tuple0, w) ->
-                val (xi1, li1) = tuple0
-                val diff = xi1 - scale * li1.toFloat()
-                w * diff * diff
-            })
-            .sum<Float>()
+        ((x.zip(l)).zip(quantWeights)).map({ (tuple0, w) ->
+            val (xi1, li1) = tuple0
+            val diff = xi1 - scale * li1.toFloat()
+            w * diff * diff
+        }).sum<Float>()
     for (isMatch in -4..4) {
         if (isMatch == 0) {
             continue
@@ -482,14 +484,12 @@ internal fun makeQpQuants(n: Int, nmax: UByte, x: List<Float>, l: MutableList<UB
         val iscaleIs = (0.1f * isMatch.toFloat() + nmax.toFloat()) / max
         val scaleIs = 1.0f / iscaleIs
         val mse =
-            (x.zip(quantWeights))
-                .map({ (xi1, w) ->
-                    var li1 = nearestInt(iscaleIs * xi1).toUByte()
-                    li1 = li1.min(nmax)
-                    val diff = xi1 - scaleIs * li1.toFloat()
-                    w * diff * diff
-                })
-                .sum<Float>()
+            (x.zip(quantWeights)).map({ (xi1, w) ->
+                var li1 = nearestInt(iscaleIs * xi1).toUByte()
+                li1 = li1.min(nmax)
+                val diff = xi1 - scaleIs * li1.toFloat()
+                w * diff * diff
+            }).sum<Float>()
         if (mse < bestMse) {
             bestMse = mse
             iscale = iscaleIs
@@ -498,23 +498,23 @@ internal fun makeQpQuants(n: Int, nmax: UByte, x: List<Float>, l: MutableList<UB
     var sumlx = 0.0
     var suml2 = 0.0
     for ((xi1, li1, w) in ((x.zip(l)).zip(quantWeights))) {
-        var liNew = (iscale * xi1).round().toUByte()
+        var liNew = kmRoundf32((iscale * xi1)).toUByte()
         liNew = liNew.min(nmax)
         li1 = liNew
         sumlx += w * xi1 * liNew.toFloat()
-        suml2 += w * (liNew.toFloat()).powi(2)
+        suml2 += w * kmPowif32((liNew.toFloat()), 2)
     }
     for (unused in 0 until 5) {
         var nChanged = 0
         for ((xi2, li2, w1) in ((x.zip(l)).zip(quantWeights))) {
             var slx = sumlx - w1 * xi2 * li2.toFloat()
-            var sl2 = suml2 - w1 * (li2.toFloat()).powi(2)
-            if (slx > 0.0f && sl2 > 0.0) {
+            var sl2 = suml2 - w1 * kmPowif32((li2.toFloat()), 2)
+            if (slx > 0.0f && sl2 > 0.0f) {
                 val newLi = (nearestInt(xi2 * sl2 / slx).toUByte()).min(nmax)
                 if (newLi != li2) {
                     slx += w1 * xi2 * newLi.toFloat()
-                    sl2 += w1 * (newLi.toFloat()).powi(2)
-                    if (slx.powi(2) * suml2 > sumlx.powi(2) * sl2) {
+                    sl2 += w1 * kmPowif32((newLi.toFloat()), 2)
+                    if (kmPowif32(slx, 2) * suml2 > sumlx.powi(2) * sl2) {
                         li2 = newLi
                         sumlx = slx
                         suml2 = sl2

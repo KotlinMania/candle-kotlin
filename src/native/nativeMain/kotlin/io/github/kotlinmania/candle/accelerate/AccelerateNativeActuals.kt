@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlin.ExperimentalUnsignedTypes::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalUnsignedTypes::class)
 
 package io.github.kotlinmania.candle.accelerate
 
@@ -28,11 +28,12 @@ import io.github.kotlinmania.candle.accelerate.cinterop.candleAccelerateVvsqrt
 import io.github.kotlinmania.candle.accelerate.cinterop.candleAccelerateVvsqrtf
 import io.github.kotlinmania.candle.accelerate.cinterop.candleAccelerateVvtanh
 import io.github.kotlinmania.candle.accelerate.cinterop.candleAccelerateVvtanhf
-import io.github.kotlinmania.libc.CLong
-import io.github.kotlinmania.libc.CUlong
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CLong
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CUlong
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toCPointer
 
 public actual fun sgemmFfi(transa: ConstPtr, transb: ConstPtr, m: ConstPtr, n: ConstPtr, k: ConstPtr, alpha: ConstPtr, a: ConstPtr, lda: ConstPtr, b: ConstPtr, ldb: ConstPtr, beta: ConstPtr, c: MutPtr, ldc: ConstPtr) {

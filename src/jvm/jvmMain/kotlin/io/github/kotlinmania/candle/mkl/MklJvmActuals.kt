@@ -1,8 +1,8 @@
-@file:OptIn(kotlin.ExperimentalUnsignedTypes::class)
+@file:OptIn(ExperimentalUnsignedTypes::class)
 
 package io.github.kotlinmania.candle.mkl
 
-import io.github.kotlinmania.libc.CInt
+import io.github.kotlinmania.rustlang.core.ffi.primitives.CInt
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
 
@@ -46,10 +46,7 @@ private object MklJniBridge {
         val stream = MklJniBridge::class.java.classLoader?.getResourceAsStream(resourcePath)
         if (stream != null) {
             val suffix = "." + libFileName.substringAfterLast('.')
-            val extracted =
-                java.nio.file.Files
-                    .createTempFile("candle_jni-", suffix)
-                    .toFile()
+            val extracted = java.nio.file.Files.createTempFile("candle_jni-", suffix).toFile()
             extracted.deleteOnExit()
             stream.use { input ->
                 extracted.outputStream().use { output ->

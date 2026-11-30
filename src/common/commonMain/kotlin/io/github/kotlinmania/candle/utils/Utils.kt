@@ -3,22 +3,48 @@ package io.github.kotlinmania.candle.utils
 
 import io.github.kotlinmania.candle.cpu.Cpu
 import io.github.kotlinmania.candle.cpu.features.get
-import io.github.kotlinmania.libc.pthreadSetQosClassSelfNp
+import io.github.kotlinmania.libc.new.apple.libpthread.pthread.qos.pthreadSetQosClassSelfNp
 import io.github.kotlinmania.libc.qosclasst.QOS_CLASS_USER_INTERACTIVE
-import io.github.kotlinmania.libc.sysctlbyname
-import io.github.kotlinmania.numcpus.getPhysical
+import io.github.kotlinmania.libc.unix.bsd.apple.sysctlbyname
 import io.github.kotlinmania.rayon.ThreadPool
 import io.github.kotlinmania.rayon.ThreadPoolBuilder
 import io.github.kotlinmania.rustlang.core.RustAny
+import io.github.kotlinmania.rustlang.core.cell.UnsafeCell
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.cmp.max
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.hint.spinLoop
 import io.github.kotlinmania.rustlang.core.mem.AddressableLocal
-import io.github.kotlinmania.rustlang.core.mem.ObjectSlotLayout
 import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
 import io.github.kotlinmania.rustlang.core.mem.TypeLayout
+import io.github.kotlinmania.rustlang.core.mem.UnresolvedTypeLayout
 import io.github.kotlinmania.rustlang.core.mem.constPtrFromRustCast
+import io.github.kotlinmania.rustlang.core.mem.sizeOf
+import io.github.kotlinmania.rustlang.core.num.divCeil
+import io.github.kotlinmania.rustlang.core.num.saturatingSub
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.add
+import io.github.kotlinmania.rustlang.core.ptr.constptr.cast
+import io.github.kotlinmania.rustlang.core.ptr.constptr.len
+import io.github.kotlinmania.rustlang.core.ptr.constptr.wrappingAdd
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.cast
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.len
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.wrappingAdd
 import io.github.kotlinmania.rustlang.core.result.Result
-import io.github.kotlinmania.rustlang.core.result.unwrapOr
+import io.github.kotlinmania.rustlang.core.slice.asPtr
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustlang.core.sync.atomic.AtomicBool
+import io.github.kotlinmania.rustlang.core.sync.atomic.AtomicUsize
+import io.github.kotlinmania.rustlang.core.sync.atomic.Ordering
+import io.github.kotlinmania.rustlang.core.sync.atomic.asPtr
+import io.github.kotlinmania.rustlang.core.sync.atomic.fetchAdd
+import io.github.kotlinmania.rustlang.core.sync.atomic.load
+import io.github.kotlinmania.rustlang.core.sync.atomic.store
+import io.github.kotlinmania.rustlang.std.sync.nonpoison.mutex.Mutex
+import io.github.kotlinmania.rustlang.std.sync.oncelock.OnceLock
 
 // Useful functions for checking features.
 
@@ -239,7 +265,7 @@ public class BarrierPool internal constructor(
         run {
             val work = this.inner.work.get()
             work.trampoline = callTrampoline<(Int) -> Unit>
-            work.data = ConstPtr((constPtrFromRustCast(f)).rawAddress, (constPtrFromRustCast(f)).rawMeta)
+            work.data = (constPtrFromRustCast(f)).let { ptrSrc -> ConstPtr(ptrSrc.rawAddress, ptrSrc.rawMeta) }
         }
         val handles = this.inner.handles.get()!!
         for (root in this.rootWorkers) {
@@ -247,6 +273,7 @@ public class BarrierPool internal constructor(
             handles[root].unpark()
         }
         // Guard waits for workers and propagates panics on drop.
+        BarrierGuard(inner = this.inner, roots = this.rootWorkers, gen = newGen)
         // Main thread participates as worker n (workers are 0..n-1).
         f(n)
         // _guard drops here, waiting for root workers.
@@ -254,7 +281,7 @@ public class BarrierPool internal constructor(
 
     // Uniform, short work units can avoid shared-cursor contention by assigning
     // one contiguous range per thread.
-    internal fun executeStatic(nItems: Int, f: (IntRange) -> Unit) {
+    public fun executeStatic(nItems: Int, f: (IntRange) -> Unit) {
         if (nItems == 0) {
             return
         }
@@ -340,7 +367,7 @@ public class BarrierPool internal constructor(
                     Builder.new().name("candle-bp-$tid").spawn(closure@{
                         IN_BARRIER_POOL.with({ f -> f.set(true) })
                         setThreadAffinity()
-                        val inner1 = (ObjectSlotLayout<BarrierPoolInner>()).readNative(((ConstPtr(innerPtr.toLong()))).rawAddress)
+                        val inner1 = (UnresolvedTypeLayout<BarrierPoolInner>()).readNative(((ConstPtr(innerPtr.toLong()))).rawAddress)
                         val slot = inner1.slots[tid]
                         var gen = 0
                         while (true) {
@@ -378,8 +405,8 @@ public class BarrierPool internal constructor(
                                 val work = inner1.work.get()
                                 (work.trampoline)(work.data, tid)
                             }))) {
-                                is Err -> {
-                                    val payload = matchVal.error
+                                is Result.Err<*, *> -> {
+                                    val payload = matchVal.errValue()
                                     var p = inner1.panicPayload.lock().unwrap()
                                     if (p == null) {
                                         p = payload
@@ -404,15 +431,15 @@ public class BarrierPool internal constructor(
     }
 }
 
-public fun callTrampoline(data: ConstPtr, tid: Int, typeLayoutF: TypeLayout<F>) {
-    (ObjectSlotLayout<(Int) -> Unit>()).readNative(((ConstPtr(data.rawAddress, data.rawMeta))).rawAddress)(tid)
+public fun callTrampoline(data: ConstPtr, tid: Int, typeLayoutF: TypeLayout<F> = UnresolvedTypeLayout()) {
+    (UnresolvedTypeLayout<(Int) -> Unit>()).readNative(((ConstPtr(data.rawAddress, data.rawMeta))).rawAddress)(tid)
 }
 
 /**
  * Build the two-level fan-out tree. First worker in each cluster is leader.
  */
 public fun computeTree(nWorkers: Int, clusterSize: Int): Pair<List<List<Int>>, List<Int>> {
-    val children = mutableListOf(mutableListOf(), nWorkers)
+    val children = run { val repeatElem1 = mutableListOf(); MutableList(nWorkers) { repeatElem1 } }
     if (nWorkers == 0 || clusterSize <= 1 || clusterSize == Int.MAX_VALUE) {
         // Flat: every worker is a root.
         return Pair(children, (0 until nWorkers).collect())
@@ -489,16 +516,16 @@ public fun initGlobalThreadpool() {
 public fun defaultNumThreads(): Int {
     val physical = run {
         (perfCoreCount() ?: getPhysical())
-        ((linuxEnvCpuMask() ?: .linuxPreferredCpus())?.let(List.len) ?: getPhysical())
+        ((linuxEnvCpuMask() ?: linuxPreferredCpus())?.let(List.len) ?: getPhysical())
         getPhysical()
     }
     return physical.max(1)
     // safeguard against bad number
 }
 
-public fun rayonNumThreads(): Int = (variable("RAYON_NUM_THREADS").ok()?.let({ s -> Int.fromStr(s).ok() }).filter({ nt -> nt > 0 }) ?: .defaultNumThreads())
+public fun rayonNumThreads(): Int = (variable("RAYON_NUM_THREADS").ok()?.let({ s -> Int.fromStr(s).ok() }).filter({ nt -> nt > 0 }) ?: defaultNumThreads())
 
-public fun candleNumThreads(): Int = (variable("CANDLE_NUM_THREADS").ok()?.let({ s -> Int.fromStr(s).ok() }).filter({ nt -> nt > 0 }) ?: .rayonNumThreads())
+public fun candleNumThreads(): Int = (variable("CANDLE_NUM_THREADS").ok()?.let({ s -> Int.fromStr(s).ok() }).filter({ nt -> nt > 0 }) ?: rayonNumThreads())
 
 public fun getNumThreads(): Int {
     // Respond to the same environment variable as rayon.
@@ -511,19 +538,19 @@ public fun getNumThreads(): Int {
  */
 public fun perfCoreCount(): Int? {
     val localStorageL429C4 = AddressableLocal(0u, PrimitiveLayouts.U32)
-    var count by localStorageL429C4
+    val count by localStorageL429C4
     val size = sizeOf<UInt>(typeLayoutT = PrimitiveLayouts.U32)
-    val ret = sysctlbyname("hw.perflevel0.logicalcpu".asPtr().cast(), MutPtr((MutPtr(localStorageL429C4.asMutPtr().rawAddress)).rawAddress, (MutPtr(localStorageL429C4.asMutPtr().rawAddress)).rawMeta), size, MutPtr(0L), 0)
+    val ret = sysctlbyname("hw.perflevel0.logicalcpu".asPtr().cast(), (MutPtr(localStorageL429C4.asMutPtr().rawAddress)).let { ptrSrc -> MutPtr(ptrSrc.rawAddress, ptrSrc.rawMeta) }, size, MutPtr(0L), 0)
     return (ret == 0 && count > 0u).thenSome(count.toInt())
 }
 
 public fun linuxPreferredCpus(): List<Int>? {
-    val CPUS: OnceLock<List<Int>?>  = OnceLock.new()
+    val CPUS: OnceLock<List<Int>?> = OnceLock.new()
     return CPUS.getOrInit(::linuxDetectPreferredCpus).asDeref()
 }
 
 public fun linuxEnvCpuMask(): List<Int>? {
-    val CPUS: OnceLock<List<Int>?>  = OnceLock.new()
+    val CPUS: OnceLock<List<Int>?> = OnceLock.new()
     return CPUS.getOrInit({
         variable("CANDLE_CPU_MASK").ok()?.let({ mask -> linuxParseCpuList(mask) })
     })
@@ -539,14 +566,14 @@ public fun linuxParseCpuList(mask: String): List<Int>? {
         val (start2, end2) =
             when (val matchVal = part.let { s -> val idx = s.indexOf('-'); if (idx < 0) null else Pair(s.substring(0, idx), s.substring(idx + 1)) }) {
                 null -> {
-                    val cpu = ((part.toIntOrNull()?.let { Result.Ok(it) } ?: Result.Err("failed to parse Int")).ok() ?: return null)
+                    val cpu = ((part.toIntOrNull()?.let { Result.Ok<Int, String>(it) } ?: Result.Err<Int, String>("failed to parse Int")).ok() ?: return null)
                     Pair(cpu, cpu)
                 }
                 else -> {
                     val start = matchVal.first
                     val end = matchVal.second
-                    val start1 = ((start.trim().toIntOrNull()?.let { Result.Ok(it) } ?: Result.Err("failed to parse Int")).ok() ?: return null)
-                    val end1 = ((end.trim().toIntOrNull()?.let { Result.Ok(it) } ?: Result.Err("failed to parse Int")).ok() ?: return null)
+                    val start1 = ((start.trim().toIntOrNull()?.let { Result.Ok<Int, String>(it) } ?: Result.Err<Int, String>("failed to parse Int")).ok() ?: return null)
+                    val end1 = ((end.trim().toIntOrNull()?.let { Result.Ok<Int, String>(it) } ?: Result.Err<Int, String>("failed to parse Int")).ok() ?: return null)
                     Pair(start1, end1)
                 }
             }
@@ -565,13 +592,13 @@ public fun linuxDetectPreferredCpus(): List<Int>? {
         public var idx: Int = 0,
         public var capacity: Int = 0,
     )
-    val cpus = mutableListOf()
+    val cpus = mutableListOf<Cpu>()
     for (entry in (readDir("/sys/devices/system/cpu").ok() ?: return null).flatten()) {
         val cpuName = entry.fileName()
         val cpuName1 = (cpuName.toStr() ?: return null)
-        val idx = (cpuName1.takeIf { it.startsWith("cpu") }?.removePrefix("cpu"))?.let({ idx -> (idx.toIntOrNull()?.let { Result.Ok(it) } ?: Result.Err("failed to parse Int")).ok() }) ?: continue
+        val idx = (cpuName1.takeIf { it.startsWith("cpu") }?.removePrefix("cpu"))?.let({ idx -> (idx.toIntOrNull()?.let { Result.Ok<Int, String>(it) } ?: Result.Err<Int, String>("failed to parse Int")).ok() }) ?: continue
         val path = entry.path()
-        val capacity = (((readToString(path.join("cpu_capacity")).ok() ?: return null).trim().toIntOrNull()?.let { Result.Ok(it) } ?: Result.Err("failed to parse Int")).ok() ?: return null)
+        val capacity = (((readToString(path.join("cpu_capacity")).ok() ?: return null).trim().toIntOrNull()?.let { Result.Ok<Int, String>(it) } ?: Result.Err<Int, String>("failed to parse Int")).ok() ?: return null)
         cpus.add(Cpu(idx = idx, capacity = capacity))
     }
     if (cpus.size < 2) {
@@ -590,7 +617,7 @@ public fun linuxDetectPreferredCpus(): List<Int>? {
 
 public var POOL: OnceLock<ThreadPool> = OnceLock.new()
 
-internal fun candlePool(): ThreadPool =
+public fun candlePool(): ThreadPool =
     POOL.getOrInit({
         ThreadPoolBuilder.new().numThreads(getNumThreads()).startHandler({ setThreadAffinity() }).build().expect("failed to build candle rayon threadpool")
     })
@@ -608,9 +635,9 @@ public fun hasAccelerate(): Boolean = false
 
 public fun hasMkl(): Boolean = false
 
-public fun cudaIsAvailable(): Boolean = true
+public fun cudaIsAvailable(): Boolean = false
 
-public fun metalIsAvailable(): Boolean = true
+public fun metalIsAvailable(): Boolean = false
 
 public fun withAvx(): Boolean = get().avx2
 

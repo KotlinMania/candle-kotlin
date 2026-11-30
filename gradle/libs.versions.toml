@@ -108,15 +108,8 @@ candle-commonMain = [
   "serde-json-kotlin",
   "kotlinx-datetime",
   "collections-immutable",
-  "accelerate-src-kotlin",
   "byteorder-kotlin",
-  "candle-kernels-kotlin",
-  "candle-metal-kernels-kotlin",
-  "objc2-metal-kotlin",
-  "objc2-foundation-kotlin",
-  "cudarc-kotlin",
   "gemm-kotlin",
-  "intel-mkl-src-kotlin",
   "libc-kotlin",
   "windows-sys-kotlin",
   "libm-kotlin",
@@ -133,6 +126,22 @@ candle-commonMain = [
   "km-io",
   "safetensors-kotlin",
   "zip-kotlin",
+  "rust-lang-kotlin",
+]
+candle-feature-metal = [
+  "candle-metal-kernels-kotlin",
+  "objc2-metal-kotlin",
+  "objc2-foundation-kotlin",
+]
+candle-feature-cuda = [
+  "candle-kernels-kotlin",
+  "cudarc-kotlin",
+]
+candle-feature-accelerate = [
+  "accelerate-src-kotlin",
+]
+candle-feature-mkl = [
+  "intel-mkl-src-kotlin",
 ]
 candle-commonTest = [
   "kotlinx-coroutines-test",

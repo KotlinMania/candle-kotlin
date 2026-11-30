@@ -21,139 +21,149 @@ import io.github.kotlinmania.candle.op.UnaryOpT
 import io.github.kotlinmania.candle.scalar.Scalar
 import io.github.kotlinmania.candle.shape.Shape
 import io.github.kotlinmania.rustlang.core.mem.TypeLayout
+import io.github.kotlinmania.rustlang.core.ptr.writeBytes
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 public typealias Device = MetalDevice
 
 public typealias Storage = MetalStorage
 
-public class MetalDevice : BackendDevice<MetalStorage> {
-    public fun setSeed(arg0: ULong): Result<Unit> = Result.Err(Error.NotCompiledWithMetalSupport)
+public class MetalDevice : BackendDevice<MetalDevice, MetalStorage> {
+    public fun clone(): MetalDevice = MetalDevice()
 
-    public fun getCurrentSeed(): Result<ULong> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun setSeed(arg0: ULong): Result<Unit> = RustResult.Err<Unit, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun location(): DeviceLocation {
+    public override fun getCurrentSeed(): Result<ULong> = RustResult.Err<ULong, Error>(Error.NotCompiledWithMetalSupport)
+
+    public override fun location(): DeviceLocation {
         error("metal support has not been enabled, add `metal` feature to enable.")
     }
 
-    public fun sameDevice(arg0: MetalDevice): Boolean {
+    public override fun sameDevice(arg0: MetalDevice): Boolean {
         error("metal support has not been enabled, add `metal` feature to enable.")
     }
 
-    public fun zerosImpl(shape: Shape, dtype: DType): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun zerosImpl(shape: Shape, dtype: DType): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun allocUninit(shape: Shape, dtype: DType): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun allocUninit(shape: Shape, dtype: DType): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun <T : WithDType> storageFromSlice(arg0: List<T>): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun <T : WithDType<T>> storageFromSlice(arg0: List<T>): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun storageFromCpuStorage(arg0: CpuStorage): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun storageFromCpuStorage(arg0: CpuStorage): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun storageFromCpuStorageOwned(arg0: CpuStorage): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun storageFromCpuStorageOwned(arg0: CpuStorage): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun randUniform(arg0: Shape, arg1: DType, arg2: Double, arg3: Double): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun randUniform(arg0: Shape, arg1: DType, arg2: Double, arg3: Double): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun randNormal(arg0: Shape, arg1: DType, arg2: Double, arg3: Double): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun randNormal(arg0: Shape, arg1: DType, arg2: Double, arg3: Double): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun synchronize(): Result<Unit> = Result.Ok(Unit)
+    public override fun synchronize(): Result<Unit> = RustResult.Ok<Unit, Error>(Unit)
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<MetalDevice> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<MetalDevice> {
+        public fun typeLayout(): TypeLayout<MetalDevice> =
+            object : TypeLayout<MetalDevice> {
                 override val alignBytes: Long = 1L
                 override val sizeBytes: Long = 0L
                 override fun readNative(addr: Long): MetalDevice =
                     MetalDevice()
                 override fun writeNative(addr: Long, value: MetalDevice) {
                 }
+                override fun readBytes(buf: ByteArray, offset: Int): MetalDevice =
+                    MetalDevice()
+                override fun writeBytes(buf: ByteArray, offset: Int, value: MetalDevice) {
+                }
             }
 
-        public fun new(arg0: ULong): Result<MetalDevice> = Result.Err(Error.NotCompiledWithMetalSupport)
+        public fun new(arg0: Int): Result<MetalDevice> = RustResult.Err(Error.NotCompiledWithMetalSupport)
     }
 }
 
-public class MetalStorage : BackendStorage<MetalDevice> {
-    public fun tryClone(arg0: Layout): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+public class MetalStorage : BackendStorage<MetalStorage, MetalDevice> {
+    public override fun tryClone(arg0: Layout): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun dtype(): DType {
+    public override fun dtype(): DType {
         error("metal support has not been enabled, add `metal` feature to enable.")
     }
 
-    public fun device(): MetalDevice {
+    public override fun device(): MetalDevice {
         error("metal support has not been enabled, add `metal` feature to enable.")
     }
 
-    public fun constSet(arg0: Scalar, arg1: Layout): Result<Unit> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun constSet(arg0: Scalar, arg1: Layout): Result<Unit> = RustResult.Err<Unit, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun toCpuStorage(): Result<CpuStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun toCpuStorage(): Result<CpuStorage> = RustResult.Err<CpuStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun affine(arg0: Layout, arg1: Double, arg2: Double): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun affine(arg0: Layout, arg1: Double, arg2: Double): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun powf(arg0: Layout, arg1: Double): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun powf(arg0: Layout, arg1: Double): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun elu(arg0: Layout, arg1: Double): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun elu(arg0: Layout, arg1: Double): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun reduceOp(arg0: ReduceOp, arg1: Layout, arg2: List<ULong>): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun reduceOp(arg0: ReduceOp, arg1: Layout, arg2: List<Int>): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun cmp(arg0: CmpOp, arg1: MetalStorage, arg2: Layout, arg3: Layout): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun cmp(arg0: CmpOp, arg1: MetalStorage, arg2: Layout, arg3: Layout): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun toDtype(arg0: Layout, arg1: DType): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun toDtype(arg0: Layout, arg1: DType): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun <B : UnaryOpT> unaryImpl(arg0: Layout): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun <B : UnaryOpT<B>> unaryImpl(arg0: Layout): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun <B : BinaryOpT> binaryImpl(arg0: MetalStorage, arg1: Layout, arg2: Layout): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun <B : BinaryOpT<B>> binaryImpl(arg0: MetalStorage, arg1: Layout, arg2: Layout): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun whereCond(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun whereCond(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun conv1d(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: ParamsConv1D): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun conv1d(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: ParamsConv1D): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun convTranspose1d(l: Layout, kernel: MetalStorage, kernelL: Layout, params: ParamsConvTranspose1D): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun convTranspose1d(l: Layout, kernel: MetalStorage, kernelL: Layout, params: ParamsConvTranspose1D): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun conv2d(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: ParamsConv2D): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun conv2d(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: ParamsConv2D): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun convTranspose2d(l: Layout, kernel: MetalStorage, kernelL: Layout, params: ParamsConvTranspose2D): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun convTranspose2d(l: Layout, kernel: MetalStorage, kernelL: Layout, params: ParamsConvTranspose2D): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun indexSelect(arg0: MetalStorage, arg1: Layout, arg2: Layout, arg3: ULong): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun indexSelect(arg0: MetalStorage, arg1: Layout, arg2: Layout, arg3: Int): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun gather(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: ULong): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun gather(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: Int): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun scatterSet(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout, arg5: ULong): Result<Unit> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun scatterSet(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout, arg5: Int): Result<Unit> = RustResult.Err<Unit, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun scatterAddSet(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout, arg5: ULong): Result<Unit> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun scatterAddSet(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout, arg5: Int): Result<Unit> = RustResult.Err<Unit, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun indexAdd(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout, arg5: ULong): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun indexAdd(arg0: Layout, arg1: MetalStorage, arg2: Layout, arg3: MetalStorage, arg4: Layout, arg5: Int): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun matmul(arg0: MetalStorage, arg1: List<Any?>, arg2: Layout, arg3: Layout): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun matmul(arg0: MetalStorage, arg1: List<Any?>, arg2: Layout, arg3: Layout): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun copyStridedSrc(arg0: MetalStorage, arg1: ULong, arg2: Layout): Result<Unit> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun copyStridedSrc(arg0: MetalStorage, arg1: Int, arg2: Layout): Result<Unit> = RustResult.Err<Unit, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun copy2d(arg0: MetalStorage, arg1: ULong, arg2: ULong, arg3: ULong, arg4: ULong, arg5: ULong, arg6: ULong): Result<Unit> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun copy2d(arg0: MetalStorage, arg1: Int, arg2: Int, arg3: Int, arg4: Int, arg5: Int, arg6: Int): Result<Unit> = RustResult.Err<Unit, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun avgPool2d(arg0: Layout, arg1: Pair<ULong, ULong>, arg2: Pair<ULong, ULong>): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun avgPool2d(arg0: Layout, arg1: Pair<Int, Int>, arg2: Pair<Int, Int>): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun maxPool2d(arg0: Layout, arg1: Pair<ULong, ULong>, arg2: Pair<ULong, ULong>): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun maxPool2d(arg0: Layout, arg1: Pair<Int, Int>, arg2: Pair<Int, Int>): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun upsampleNearest1d(arg0: Layout, arg1: ULong): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun upsampleNearest1d(arg0: Layout, arg1: Int): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun upsampleNearest2d(arg0: Layout, arg1: ULong, arg2: ULong): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun upsampleNearest2d(arg0: Layout, arg1: Int, arg2: Int): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
-    public fun upsampleBilinear2d(arg0: Layout, arg1: ULong, arg2: ULong, arg3: Boolean, arg4: Double?, arg5: Double?): Result<MetalStorage> = Result.Err(Error.NotCompiledWithMetalSupport)
+    public override fun upsampleBilinear2d(arg0: Layout, arg1: Int, arg2: Int, arg3: Boolean, arg4: Double?, arg5: Double?): Result<MetalStorage> = RustResult.Err<MetalStorage, Error>(Error.NotCompiledWithMetalSupport)
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<MetalStorage> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<MetalStorage> {
+        public fun typeLayout(): TypeLayout<MetalStorage> =
+            object : TypeLayout<MetalStorage> {
                 override val alignBytes: Long = 1L
                 override val sizeBytes: Long = 0L
                 override fun readNative(addr: Long): MetalStorage =
                     MetalStorage()
                 override fun writeNative(addr: Long, value: MetalStorage) {
                 }
+                override fun readBytes(buf: ByteArray, offset: Int): MetalStorage =
+                    MetalStorage()
+                override fun writeBytes(buf: ByteArray, offset: Int, value: MetalStorage) {
+                }
             }
     }
 }
 
 public sealed class MetalError {
-    public data class Message(
-        public var value: String,
-    ) : MetalError()
+    public data class Message(public var value: String) : MetalError()
 
     public companion object {
         public fun from(e: String): MetalError = MetalError.Message(e)

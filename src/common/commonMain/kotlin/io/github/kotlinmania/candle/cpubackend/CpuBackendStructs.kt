@@ -1,12 +1,9 @@
 package io.github.kotlinmania.candle.cpubackend
 
-import io.github.kotlinmania.bf16.ZERO
-import io.github.kotlinmania.bf16.fromF64
 import io.github.kotlinmania.candle.backend.BackendDevice
 import io.github.kotlinmania.candle.conv.ParamsConv1D
 import io.github.kotlinmania.candle.conv.ParamsConvTranspose1D
 import io.github.kotlinmania.candle.conv.ParamsConvTranspose2D
-import io.github.kotlinmania.candle.cpu.Cpu
 import io.github.kotlinmania.candle.cpubackend.utils.Map1
 import io.github.kotlinmania.candle.cpubackend.utils.Map1Any
 import io.github.kotlinmania.candle.cpubackend.utils.Map2
@@ -15,210 +12,173 @@ import io.github.kotlinmania.candle.cpubackend.utils.Map2U8
 import io.github.kotlinmania.candle.cpubackend.utils.binaryMap
 import io.github.kotlinmania.candle.cpubackend.utils.unaryMap
 import io.github.kotlinmania.candle.device.DeviceLocation
-import io.github.kotlinmania.candle.dims3
-import io.github.kotlinmania.candle.dims4
 import io.github.kotlinmania.candle.dtype.DType
 import io.github.kotlinmania.candle.dtype.IntDType
 import io.github.kotlinmania.candle.dtype.WithDType
 import io.github.kotlinmania.candle.error.Error
 import io.github.kotlinmania.candle.error.MatMulUnexpectedStriding
 import io.github.kotlinmania.candle.error.Result
-import io.github.kotlinmania.candle.error.bail
 import io.github.kotlinmania.candle.layout.Layout
 import io.github.kotlinmania.candle.nditer.NdIter
 import io.github.kotlinmania.candle.op.CmpOp
 import io.github.kotlinmania.candle.shape.Shape
+import io.github.kotlinmania.candle.shape.dims3
+import io.github.kotlinmania.candle.shape.dims4
 import io.github.kotlinmania.candle.utils.getNumThreads
 import io.github.kotlinmania.float8.F8e4m3
 import io.github.kotlinmania.gemm.Parallelism
 import io.github.kotlinmania.gemm.gemm
 import io.github.kotlinmania.half.Bf16
 import io.github.kotlinmania.half.F16
-import io.github.kotlinmania.numtraits.Float
 import io.github.kotlinmania.numtraits.Num
+import io.github.kotlinmania.numtraits.float.Float
 import io.github.kotlinmania.rand.distr.Uniform
 import io.github.kotlinmania.rand.prelude.*
-import io.github.kotlinmania.rand.rng
+import io.github.kotlinmania.rand.rngs.rng
 import io.github.kotlinmania.randdistr.Normal
 import io.github.kotlinmania.rayon.prelude.*
-import io.github.kotlinmania.rustlang.core.mem.MaybeUninit
-import io.github.kotlinmania.rustlang.core.mem.ObjectSlotLayout
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.cmp.clamp
+import io.github.kotlinmania.rustlang.core.cmp.max
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.convert.num.from
 import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
 import io.github.kotlinmania.rustlang.core.mem.TypeLayout
+import io.github.kotlinmania.rustlang.core.mem.UnresolvedTypeLayout
+import io.github.kotlinmania.rustlang.core.mem.kmCompareValues
+import io.github.kotlinmania.rustlang.core.mem.maybeuninit.MaybeUninit
 import io.github.kotlinmania.rustlang.core.mem.mutPtrFromRustCast
+import io.github.kotlinmania.rustlang.core.mem.transmuteWithLayouts
+import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
+import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.add
+import io.github.kotlinmania.rustlang.core.ptr.constptr.len
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.len
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.writeBytes
+import io.github.kotlinmania.rustlang.core.ptr.writeBytes
+import io.github.kotlinmania.rustlang.core.slice.asMutPtr
+import io.github.kotlinmania.rustlang.core.slice.asPtr
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 public typealias Storage = CpuStorage
 
-public class CpuDevice : BackendDevice<CpuStorage> {
-    public fun location(): DeviceLocation = Cpu
+public class CpuDevice : BackendDevice<CpuDevice, CpuStorage> {
+    public fun clone(): CpuDevice = CpuDevice()
 
-    public fun sameDevice(arg0: CpuDevice): Boolean = true
+    public override fun location(): DeviceLocation = DeviceLocation.Cpu
 
-    public fun <T : WithDType> storageFromSlice(s: List<T>, toCpuStorageTFn: (Any?) -> Any?): Result<CpuStorage> = Result.Ok(toCpuStorageTFn(s))
+    public override fun sameDevice(arg0: CpuDevice): Boolean = true
 
-    public fun storageFromCpuStorage(s: CpuStorage): Result<CpuStorage> = Result.Ok(s.clone())
+    public override fun <T : WithDType<T>> storageFromSlice(s: List<T>, toCpuStorageTFn: (List<T>) -> CpuStorage): Result<CpuStorage> = RustResult.Ok(toCpuStorageTFn(s))
 
-    public fun storageFromCpuStorageOwned(s: CpuStorage): Result<CpuStorage> = Result.Ok(s)
+    public override fun storageFromCpuStorage(s: CpuStorage): Result<CpuStorage> = RustResult.Ok(s.clone())
 
-    public fun setSeed(seed: ULong): Result<Unit> = bail("cannot seed the CPU rng with set_seed")
+    public override fun storageFromCpuStorageOwned(s: CpuStorage): Result<CpuStorage> = RustResult.Ok(s)
 
-    public fun getCurrentSeed(): Result<ULong> = bail("cannot get the CPU rng seed with get_current_seed")
+    public override fun setSeed(seed: ULong): Result<Unit> = RustResult.Err(Error.Msg("cannot seed the CPU rng with set_seed".into()).bt())
 
-    public fun randUniform(shape: Shape, dtype: DType, min: Double, max: Double): Result<CpuStorage> {
+    public override fun getCurrentSeed(): Result<ULong> = RustResult.Err<ULong, Error>(Error.Msg("cannot get the CPU rng seed with get_current_seed".into()).bt())
+
+    public override fun randUniform(shape: Shape, dtype: DType, min: Double, max: Double): Result<CpuStorage> {
         val elemCount = shape.elemCount()
         val rng = rng()
         return when (dtype) {
-            DType.u8, DType.u32, DType.i16, DType.i32, DType.i64, DType.f6e2m3, DType.f6e3m2, DType.f4, DType.f8e8m0 -> Result.Err(Error.UnsupportedDTypeForOp(dtype, "rand_uniform").bt())
-            DType.bf16 -> {
+            DType.U8, DType.U32, DType.I16, DType.I32, DType.I64, DType.F6e2m3, DType.F6e3m2, DType.F4, DType.F8e8m0 -> RustResult.Err<CpuStorage, Error>(Error.UnsupportedDTypeForOp(dtype, "rand_uniform").bt())
+            DType.Bf16 -> {
                 val data = ArrayList(elemCount)
-                val uniform =
-                    when (val tryResult = Uniform.new(fromF64(min), fromF64(max)).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val uniform = when (val tryResult = Uniform.new(Bf16.fromF64(min), Bf16.fromF64(max)).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i in 0 until elemCount) {
                     data.add(rng.sample<Bf16>(uniform))
                 }
-                Result.Ok(CpuStorage.bf16(data))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.Bf16(data))
             }
-            DType.f16 -> {
+            DType.F16 -> {
                 val data1 = ArrayList(elemCount)
-                val uniform1 =
-                    when (
-                        val tryResult =
-                            Uniform
-                                .new(
-                                    io.github.kotlinmania.f16
-                                        .fromF64(min),
-                                    io.github.kotlinmania.f16
-                                        .fromF64(max),
-                                ).mapErr(Error::wrap)
-                    ) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val uniform1 = when (val tryResult = Uniform.new(F16.fromF64(min), F16.fromF64(max)).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i1 in 0 until elemCount) {
                     data1.add(rng.sample<F16>(uniform1))
                 }
-                Result.Ok(CpuStorage.f16(data1))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F16(data1))
             }
-            DType.f8e4m3 -> {
+            DType.F8e4m3 -> {
                 val data2 = ArrayList(elemCount)
-                val uniform2 =
-                    when (val tryResult = Uniform.new(F8e4m3.fromF64(min), F8e4m3.fromF64(max)).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val uniform2 = when (val tryResult = Uniform.new(F8e4m3.fromF64(min), F8e4m3.fromF64(max)).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i2 in 0 until elemCount) {
-                    data2.add(rng.sample<F8e4m3>(uniform2))
+                    data2.add(rng.sample(uniform2, F8E4M3))
                 }
-                Result.Ok(CpuStorage.f8e4m3(data2))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F8e4m3(data2))
             }
-            DType.f32 -> {
+            DType.F32 -> {
                 val data3 = ArrayList(elemCount)
-                val uniform3 =
-                    when (val tryResult = Uniform.new(min.toFloat(), max.toFloat()).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val uniform3 = when (val tryResult = Uniform.new(min.toFloat(), max.toFloat()).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i3 in 0 until elemCount) {
                     data3.add(rng.sample<Float>(uniform3))
                 }
-                Result.Ok(CpuStorage.f32(data3))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F32(data3))
             }
-            DType.f64 -> {
+            DType.F64 -> {
                 val data4 = ArrayList(elemCount)
-                val uniform4 =
-                    when (val tryResult = Uniform.new(min, max).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val uniform4 = when (val tryResult = Uniform.new(min, max).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i4 in 0 until elemCount) {
                     data4.add(rng.sample<Double>(uniform4))
                 }
-                Result.Ok(CpuStorage.f64(data4))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F64(data4))
             }
         }
     }
 
-    public fun randNormal(shape: Shape, dtype: DType, mean: Double, std: Double): Result<CpuStorage> {
+    public override fun randNormal(shape: Shape, dtype: DType, mean: Double, std: Double): Result<CpuStorage> {
         val elemCount = shape.elemCount()
         val rng = rng()
         return when (dtype) {
-            DType.u8, DType.u32, DType.i16, DType.i32, DType.i64, DType.f6e2m3, DType.f6e3m2, DType.f4, DType.f8e8m0 -> Result.Err(Error.UnsupportedDTypeForOp(dtype, "rand_normal").bt())
-            DType.bf16 -> {
+            DType.U8, DType.U32, DType.I16, DType.I32, DType.I64, DType.F6e2m3, DType.F6e3m2, DType.F4, DType.F8e8m0 -> RustResult.Err<CpuStorage, Error>(Error.UnsupportedDTypeForOp(dtype, "rand_normal").bt())
+            DType.Bf16 -> {
                 val data = ArrayList(elemCount)
-                val normal =
-                    when (val tryResult = Normal.new(fromF64(mean), fromF64(std)).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val normal = when (val tryResult = Normal.new(Bf16.fromF64(mean), Bf16.fromF64(std)).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i in 0 until elemCount) {
                     data.add(normal.sample(rng))
                 }
-                Result.Ok(CpuStorage.bf16(data))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.Bf16(data))
             }
-            DType.f16 -> {
+            DType.F16 -> {
                 val data1 = ArrayList(elemCount)
-                val normal1 =
-                    when (
-                        val tryResult =
-                            Normal
-                                .new(
-                                    io.github.kotlinmania.f16
-                                        .fromF64(mean),
-                                    io.github.kotlinmania.f16
-                                        .fromF64(std),
-                                ).mapErr(Error::wrap)
-                    ) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val normal1 = when (val tryResult = Normal.new(F16.fromF64(mean), F16.fromF64(std)).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i1 in 0 until elemCount) {
                     data1.add(normal1.sample(rng))
                 }
-                Result.Ok(CpuStorage.f16(data1))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F16(data1))
             }
-            DType.f8e4m3 -> {
+            DType.F8e4m3 -> {
                 val data2 = ArrayList(elemCount)
-                val normal2 =
-                    when (val tryResult = Normal.new(F8e4m3.fromF64(mean), F8e4m3.fromF64(std)).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val normal2 = when (val tryResult = Normal.new(F8e4m3.fromF64(mean), F8e4m3.fromF64(std)).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i2 in 0 until elemCount) {
                     data2.add(normal2.sample(rng))
                 }
-                Result.Ok(CpuStorage.f8e4m3(data2))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F8e4m3(data2))
             }
-            DType.f32 -> {
+            DType.F32 -> {
                 val data3 = ArrayList(elemCount)
-                val normal3 =
-                    when (val tryResult = Normal.new(mean.toFloat(), std.toFloat()).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val normal3 = when (val tryResult = Normal.new(mean.toFloat(), std.toFloat()).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i3 in 0 until elemCount) {
                     data3.add(normal3.sample(rng))
                 }
-                Result.Ok(CpuStorage.f32(data3))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F32(data3))
             }
-            DType.f64 -> {
+            DType.F64 -> {
                 val data4 = ArrayList(elemCount)
-                val normal4 =
-                    when (val tryResult = Normal.new(mean, std).mapErr(Error::wrap)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val normal4 = when (val tryResult = Normal.new(mean, std).mapErr(Error::wrap)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
                 for (i4 in 0 until elemCount) {
                     data4.add(normal4.sample(rng))
                 }
-                Result.Ok(CpuStorage.f64(data4))
+                RustResult.Ok<CpuStorage, Error>(CpuStorage.F64(data4))
             }
         }
     }
 
-    public fun allocUninit(shape: Shape, dtype: DType): Result<CpuStorage> {
+    public override fun allocUninit(shape: Shape, dtype: DType): Result<CpuStorage> {
         val elemCount = shape.elemCount()
         // The code below is highly unchecked but hopefully not directly unsound as we only consider
         // types that are Copy, not Drop, and for which all bit patterns are proper values.
@@ -226,98 +186,102 @@ public class CpuDevice : BackendDevice<CpuStorage> {
         // https://github.com/rust-lang/rust-clippy/issues/4483
         val storage =
             when (dtype) {
-                DType.u8 -> {
+                DType.U8 -> {
                     val v = ArrayList(elemCount)
                     v.setLen(elemCount)
-                    CpuStorage.u8(v)
+                    CpuStorage.U8(v)
                 }
-                DType.u32 -> {
+                DType.U32 -> {
                     val v1 = ArrayList(elemCount)
                     v1.setLen(elemCount)
-                    CpuStorage.u32(v1)
+                    CpuStorage.U32(v1)
                 }
-                DType.i16 -> {
+                DType.I16 -> {
                     val v2 = ArrayList(elemCount)
                     v2.setLen(elemCount)
-                    CpuStorage.i16(v2)
+                    CpuStorage.I16(v2)
                 }
-                DType.i32 -> {
+                DType.I32 -> {
                     val v3 = ArrayList(elemCount)
                     v3.setLen(elemCount)
-                    CpuStorage.i32(v3)
+                    CpuStorage.I32(v3)
                 }
-                DType.i64 -> {
+                DType.I64 -> {
                     val v4 = ArrayList(elemCount)
                     v4.setLen(elemCount)
-                    CpuStorage.i64(v4)
+                    CpuStorage.I64(v4)
                 }
-                DType.bf16 -> {
+                DType.Bf16 -> {
                     val v5 = ArrayList(elemCount)
                     v5.setLen(elemCount)
-                    CpuStorage.bf16(v5)
+                    CpuStorage.Bf16(v5)
                 }
-                DType.f16 -> {
+                DType.F16 -> {
                     val v6 = ArrayList(elemCount)
                     v6.setLen(elemCount)
-                    CpuStorage.f16(v6)
+                    CpuStorage.F16(v6)
                 }
-                DType.f32 -> {
+                DType.F32 -> {
                     val v7 = ArrayList(elemCount)
                     v7.setLen(elemCount)
-                    CpuStorage.f32(v7)
+                    CpuStorage.F32(v7)
                 }
-                DType.f64 -> {
+                DType.F64 -> {
                     val v8 = ArrayList(elemCount)
                     v8.setLen(elemCount)
-                    CpuStorage.f64(v8)
+                    CpuStorage.F64(v8)
                 }
-                DType.f8e4m3 -> {
+                DType.F8e4m3 -> {
                     val v9 = ArrayList(elemCount)
                     v9.setLen(elemCount)
-                    CpuStorage.f8e4m3(v9)
+                    CpuStorage.F8e4m3(v9)
                 }
-                DType.f6e2m3, DType.f6e3m2, DType.f4, DType.f8e8m0 -> {
-                    return Result.Err(Error.UnsupportedDTypeForOp(dtype, "alloc_uninit").bt())
+                DType.F6e2m3, DType.F6e3m2, DType.F4, DType.F8e8m0 -> {
+                    return RustResult.Err<CpuStorage, Error>(Error.UnsupportedDTypeForOp(dtype, "alloc_uninit").bt())
                 }
             }
-        return Result.Ok(storage)
+        return RustResult.Ok<CpuStorage, Error>(storage)
     }
 
-    public fun zerosImpl(shape: Shape, dtype: DType): Result<CpuStorage> {
+    public override fun zerosImpl(shape: Shape, dtype: DType): Result<CpuStorage> {
         val elemCount = shape.elemCount()
         val storage =
             when (dtype) {
-                DType.u8 -> CpuStorage.u8(mutableListOf(0u.toUByte(), elemCount))
-                DType.u32 -> CpuStorage.u32(mutableListOf(0u, elemCount))
-                DType.i16 -> CpuStorage.i16(mutableListOf(0, elemCount))
-                DType.i32 -> CpuStorage.i32(mutableListOf(0, elemCount))
-                DType.i64 -> CpuStorage.i64(mutableListOf(0L, elemCount))
-                DType.bf16 -> CpuStorage.bf16(mutableListOf(ZERO, elemCount))
-                DType.f16 -> CpuStorage.f16(mutableListOf(io.github.kotlinmania.f16.ZERO, elemCount))
-                DType.f32 -> CpuStorage.f32(mutableListOf(0.0f, elemCount))
-                DType.f64 -> CpuStorage.f64(mutableListOf(0.0, elemCount))
-                DType.f8e4m3 -> CpuStorage.f8e4m3(mutableListOf(F8e4m3.ZERO, elemCount))
-                DType.f6e2m3, DType.f6e3m2, DType.f4, DType.f8e8m0 -> {
-                    return Result.Err(Error.UnsupportedDTypeForOp(dtype, "zeros").bt())
+                DType.U8 -> CpuStorage.U8(MutableList(elemCount) { 0u.toUByte() })
+                DType.U32 -> CpuStorage.U32(MutableList(elemCount) { 0u })
+                DType.I16 -> CpuStorage.I16(MutableList(elemCount) { 0 })
+                DType.I32 -> CpuStorage.I32(MutableList(elemCount) { 0 })
+                DType.I64 -> CpuStorage.I64(MutableList(elemCount) { 0L })
+                DType.Bf16 -> CpuStorage.Bf16(run { val repeatElem0 = Bf16.ZERO; MutableList(elemCount) { repeatElem0 } })
+                DType.F16 -> CpuStorage.F16(run { val repeatElem1 = F16.ZERO; MutableList(elemCount) { repeatElem1 } })
+                DType.F32 -> CpuStorage.F32(MutableList(elemCount) { 0.0f })
+                DType.F64 -> CpuStorage.F64(MutableList(elemCount) { 0.0 })
+                DType.F8e4m3 -> CpuStorage.F8e4m3(run { val repeatElem2 = F8e4m3.ZERO; MutableList(elemCount) { repeatElem2 } })
+                DType.F6e2m3, DType.F6e3m2, DType.F4, DType.F8e8m0 -> {
+                    return RustResult.Err<CpuStorage, Error>(Error.UnsupportedDTypeForOp(dtype, "zeros").bt())
                 }
             }
-        return Result.Ok(storage)
+        return RustResult.Ok<CpuStorage, Error>(storage)
     }
 
-    public fun synchronize(): Result<Unit> = Result.Ok(Unit)
+    public override fun synchronize(): Result<Unit> = RustResult.Ok<Unit, Error>(Unit)
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<CpuDevice> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<CpuDevice> {
+        public fun typeLayout(): TypeLayout<CpuDevice> =
+            object : TypeLayout<CpuDevice> {
                 override val alignBytes: Long = 1L
                 override val sizeBytes: Long = 0L
                 override fun readNative(addr: Long): CpuDevice =
                     CpuDevice()
                 override fun writeNative(addr: Long, value: CpuDevice) {
                 }
+                override fun readBytes(buf: ByteArray, offset: Int): CpuDevice =
+                    CpuDevice()
+                override fun writeBytes(buf: ByteArray, offset: Int, value: CpuDevice) {
+                }
             }
 
-        public fun new(arg0: ULong): Result<CpuDevice> = Result.Ok(CpuDevice)
+        public fun new(arg0: Int): Result<CpuDevice> = RustResult.Ok(CpuDevice)
     }
 }
 
@@ -330,7 +294,7 @@ public class Cmp(
             value = v
         }
 
-    public fun <T : WithDType> f(lhs: List<T>, lhsL: Layout, rhs: List<T>, rhsL: Layout): Result<List<UByte>> {
+    public override fun <T : WithDType<T>> f(lhs: List<T>, lhsL: Layout, rhs: List<T>, rhsL: Layout): Result<List<UByte>> {
         val dst =
             when (this.value) {
                 CmpOp.Eq -> binaryMap(lhsL, rhsL, lhs, rhs, { x, y -> UByte.from(x == y) })
@@ -340,7 +304,7 @@ public class Cmp(
                 CmpOp.Gt -> binaryMap(lhsL, rhsL, lhs, rhs, { x, y -> UByte.from(x > y) })
                 CmpOp.Ge -> binaryMap(lhsL, rhsL, lhs, rhs, { x, y -> UByte.from(x >= y) })
             }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<UByte>, Error>(dst)
     }
 
     public companion object {
@@ -348,38 +312,36 @@ public class Cmp(
     }
 }
 
-public class WCond<T : IntDType>(
+public class WCond<T : IntDType<T>>(
     public var field0: List<T> = emptyList(),
     public var field1: Layout = Layout(),
 )
 
 public val OP: String = "where"
 
-public fun <I : IntDType, T : WithDType> WCond<I>.f(t: List<T>, tL: Layout, f: List<T>, fL: Layout): Result<List<T>> {
+public fun <I : IntDType<I>, T : WithDType<T>> WCond<I>.f(t: List<T>, tL: Layout, f: List<T>, fL: Layout): Result<List<T>> {
     val vs =
         run {
             val matchVal = Triple(this.field1.contiguousOffsets(), tL.contiguousOffsets(), fL.contiguousOffsets())
             when {
                 matchVal.first != null && matchVal.second != null && matchVal.third != null -> {
-                    val o1 = matchVal.first.first
-                    val o2 = matchVal.first.second
-                    val oT1 = matchVal.second.first
-                    val oT2 = matchVal.second.second
-                    val oF1 = matchVal.third.first
-                    val oF2 = matchVal.third.second
-                    val pred = ((this.field0).slice(o1 until o2))
-                    val t1 = ((t).slice(oT1 until oT2))
-                    val f1 = ((f).slice(oF1 until oF2))
-                    (pred.zip((t1.iter().zip(f1.iter()))))
-                        .map({ (p, tuple0) ->
-                            val (t2, f2) = tuple0
-                            if (p.isTrue()) {
-                                t2
-                            } else {
-                                f2
-                            }
-                        })
-                        .collect<Vec>()
+                    val o1 = matchVal.first!!.first
+                    val o2 = matchVal.first!!.second
+                    val oT1 = matchVal.second!!.first
+                    val oT2 = matchVal.second!!.second
+                    val oF1 = matchVal.third!!.first
+                    val oF2 = matchVal.third!!.second
+                    val pred = ((this.field0).subList(o1, o2))
+                    val t1 = ((t).subList(oT1, oT2))
+                    val f1 = ((f).subList(oF1, oF2))
+                    (pred.zip((t1.iter().zip(f1.iter())))).map({ (p, tuple0) ->
+                        val (t2, f2) = tuple0
+                        if (p.isTrue()) {
+                            t2
+                        } else {
+                            f2
+                        }
+                    }).collect<Vec>()
                 }
                 else -> {
                     // Same allocation strategy as `binaryMapVec`
@@ -388,9 +350,9 @@ public fun <I : IntDType, T : WithDType> WCond<I>.f(t: List<T>, tL: Layout, f: L
                     val ysToSet =
                         run {
                             val s = ys.spareCapacityMut()
-                            transmute<MutableList<MaybeUninit<T>>, MutableList<T>>(s)
+                            transmuteWithLayouts<MutableList<MaybeUninit<T>>, MutableList<T>>(s, UnresolvedTypeLayout<MutableList<MaybeUninit<T>>>(), UnresolvedTypeLayout<MutableList<T>>())
                         }
-                    val ndIter = NdIter.new(listOf(this.field1, tL, fL))
+                    val ndIter = NdIter.new(listOf(this.field1, tL, fL), 3)
                     val (innerPs, innerTs, innerFs) = ndIter.innerStrides
                     val offset = { off, i -> off + i }
                     val boffset = { off -> off }
@@ -433,7 +395,7 @@ public fun <I : IntDType, T : WithDType> WCond<I>.f(t: List<T>, tL: Layout, f: L
                 }
             }
         }
-    return Result.Ok(vs)
+    return RustResult.Ok<List<T>, Error>(vs)
 }
 
 public class ReduceIndex(
@@ -448,16 +410,12 @@ public class ReduceIndex(
         val dstLen = srcL.shape().elemCount() / reduceDimSize
         val dst: List<U> = ArrayList(dstLen)
         val dstToSet = dst.spareCapacityMut()
-        val dstToSet1 = transmute<MutableList<MaybeUninit<U>>, MutableList<U>>(dstToSet)
+        val dstToSet1 = transmuteWithLayouts<MutableList<MaybeUninit<U>>, MutableList<U>>(dstToSet, UnresolvedTypeLayout<MutableList<MaybeUninit<U>>>(), UnresolvedTypeLayout<MutableList<U>>())
         when (val matchVal = srcL.contiguousOffsets()) {
             null -> {
-                val l =
-                    when (val tryResult = srcL.narrow(this.reduceDimIndex, 0, 1)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                val l = when (val tryResult = srcL.narrow(this.reduceDimIndex, 0, 1)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<U>, Error>(tryResult.errValue()) }
                 for ((unstrIndex, srcIndex) in l.stridedIndex().mapIndexed { index, item -> Pair(index, item) }) {
-                    val src1 = ((src).slice(srcIndex until src.size))
+                    val src1 = ((src).subList(srcIndex, (src).size))
                     var acc = 0
                     var value = src1[0]
                     for (srcI in 0 until reduceDimSize) {
@@ -473,11 +431,11 @@ public class ReduceIndex(
             else -> {
                 val o1 = matchVal.first
                 val o2 = matchVal.second
-                val src2 = ((src).slice(o1 until o2))
+                val src2 = ((src).subList(o1, o2))
                 if (reduceDimStride == 1) {
                     for ((startSrcI, dstV) in dstToSet1.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
                         val startSrcI1 = startSrcI * reduceDimSize
-                        val src3 = ((src2).slice(startSrcI1 until startSrcI1 + reduceDimSize))
+                        val src3 = ((src2).subList(startSrcI1, startSrcI1 + reduceDimSize))
                         var acc1 = 0
                         var value1 = src3[0]
                         for ((srcI1, s1) in src3.iter().mapIndexed { index, item -> Pair(index, item) }) {
@@ -493,7 +451,7 @@ public class ReduceIndex(
                         val (p, q) = Pair(startSrcI2 / reduceDimStride, startSrcI2 % reduceDimStride)
                         // startSrcI = p * reduceDimStride + q
                         val startSrcI3 = p * reduceDimStride * reduceDimSize + q
-                        val src4 = ((src2).slice(startSrcI3 until src2.size))
+                        val src4 = ((src2).subList(startSrcI3, (src2).size))
                         var acc2 = 0
                         var value2 = src4[0]
                         for (srcI2 in 0 until reduceDimSize) {
@@ -509,70 +467,56 @@ public class ReduceIndex(
             }
         }
         dst.setLen(dstLen)
-        return Result.Ok(dst)
+        return RustResult.Ok<List<U>, Error>(dst)
     }
 
-    public fun <T : WithDType> f(src: List<T>, srcL: Layout, wrap: (List<T>) -> CpuStorage): Result<CpuStorage> {
+    public override fun <T : WithDType<T>> f(src: List<T>, srcL: Layout, wrap: (List<T>) -> CpuStorage): Result<CpuStorage> {
         if (srcL.shape().elemCount() == 0) {
-            when (val tryResult = Result.Err(Error.EmptyTensor(op = "reduce").bt())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+            when (val tryResult = RustResult.Err<CpuStorage, Error>(Error.EmptyTensor(op = "reduce").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) }
         }
         val dst =
             run {
                 val matchVal = Pair(this.returnIndex, this.useMin)
                 when {
-                    matchVal.first == false && matchVal.second == true ->
-                        wrap(
-                            when (val tryResult = this.foldImpl(src, srcL, { x, y -> x > y }, { v, i -> v })) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        )
-                    matchVal.first == false && matchVal.second == false ->
-                        wrap(
-                            when (val tryResult = this.foldImpl(src, srcL, { x, y -> x < y }, { v, i -> v })) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        )
+                    matchVal.first == false && matchVal.second == true -> wrap(when (val tryResult = this.foldImpl(src, srcL, { x, y -> x > y }, { v, i -> v })) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) })
+                    matchVal.first == false && matchVal.second == false -> wrap(when (val tryResult = this.foldImpl(src, srcL, { x, y -> x < y }, { v, i -> v })) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) })
                     matchVal.first == true && matchVal.second == true -> {
-                        CpuStorage.u32(
-                            when (val tryResult = this.foldImpl(src, srcL, { x, y -> x > y }, { v, i -> i.toUInt() })) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        )
+                        CpuStorage.U32(when (val tryResult = this.foldImpl(src, srcL, { x, y -> x > y }, { v, i -> i.toUInt() })) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) })
                     }
                     else -> {
-                        CpuStorage.u32(
-                            when (val tryResult = this.foldImpl(src, srcL, { x, y -> x < y }, { v, i -> i.toUInt() })) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        )
+                        CpuStorage.U32(when (val tryResult = this.foldImpl(src, srcL, { x, y -> x < y }, { v, i -> i.toUInt() })) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<CpuStorage, Error>(tryResult.errValue()) })
                     }
                 }
             }
-        return Result.Ok(dst)
+        return RustResult.Ok<CpuStorage, Error>(dst)
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<ReduceIndex> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<ReduceIndex> {
-                override val alignBytes: Long = 8L
-                override val sizeBytes: Long = 16L
+        public fun typeLayout(): TypeLayout<ReduceIndex> =
+            object : TypeLayout<ReduceIndex> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 8L
                 override fun readNative(addr: Long): ReduceIndex =
                     ReduceIndex(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.BOOL).readNative(addr + 8L),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.BOOL).readNative(addr + 9L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
+                        (PrimitiveLayouts.BOOL).readNative(addr + 4L),
+                        (PrimitiveLayouts.BOOL).readNative(addr + 5L),
                     )
                 override fun writeNative(addr: Long, value: ReduceIndex) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.reduceDimIndex)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.BOOL).writeNative(addr + 8L, value.useMin)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.BOOL).writeNative(addr + 9L, value.returnIndex)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.reduceDimIndex)
+                    (PrimitiveLayouts.BOOL).writeNative(addr + 4L, value.useMin)
+                    (PrimitiveLayouts.BOOL).writeNative(addr + 5L, value.returnIndex)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): ReduceIndex =
+                    ReduceIndex(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                        (PrimitiveLayouts.BOOL).readBytes(buf, offset + 4),
+                        (PrimitiveLayouts.BOOL).readBytes(buf, offset + 5),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: ReduceIndex) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.reduceDimIndex)
+                    (PrimitiveLayouts.BOOL).writeBytes(buf, offset + 4, value.useMin)
+                    (PrimitiveLayouts.BOOL).writeBytes(buf, offset + 5, value.returnIndex)
                 }
             }
     }
@@ -583,8 +527,8 @@ public class ReduceSum(
     public var reduceDims: List<Int> = emptyList(),
     public var reduceDimsAndStride: List<Pair<Int, Int>> = emptyList(),
 ) : Map1 {
-    public fun <T> foldImpl(src: List<T>, srcL: Layout, startElt: T, vecReduceSumTFn: (Any?) -> Any?): Result<List<T>> where T : WithDType {
-        val dst = mutableListOf(startElt, this.dstShape.elemCount())
+    public fun <T> foldImpl(src: List<T>, srcL: Layout, startElt: T, vecReduceSumTFn: (ConstPtr, MutPtr, Int) -> Unit): Result<List<T>> where T : WithDType<T> {
+        val dst = run { val repeatElem3 = startElt; MutableList(this.dstShape.elemCount()) { repeatElem3 } }
         when (val matchVal = srcL.contiguousOffsets()) {
             null -> {
                 for ((unstrIndex, srcIndex) in srcL.stridedIndex().mapIndexed { index, item -> Pair(index, item) }) {
@@ -601,23 +545,18 @@ public class ReduceSum(
             else -> {
                 val o1 = matchVal.first
                 val o2 = matchVal.second
-                val src1 = ((src).slice(o1 until o2))
+                val src1 = ((src).subList(o1, o2))
                 // Handle the case where we reduce over the last dimensions separately as it is
                 // fairly common and easy to optimize. This rely on the layout being contiguous!
                 // reduceDims is sorted, check if it is ranging from a to n-1.
-                val reduceOverLastDims =
-                    this.reduceDims
-                        .iter()
-                        .rev()
-                        .mapIndexed { index, item -> Pair(index, item) }
-                        .all({ (i, v) -> v == srcL.shape().rank() - 1 - i })
+                val reduceOverLastDims = this.reduceDims.iter().rev().mapIndexed { index, item -> Pair(index, item) }.all({ (i, v) -> v == srcL.shape().rank() - 1 - i })
                 if (reduceOverLastDims) {
                     val reduceSz = this.reduceDimsAndStride.map({ (u, _) -> u }).product<Int>()
                     for ((dstI, dstV) in ArrayDeque(dst).mapIndexed { index, item -> Pair(index, item) }) {
                         val srcI = dstI * reduceSz
-                        vecReduceSumTFn(((src1).slice(srcI until srcI + reduceSz)).asPtr(), dstV, reduceSz)
+                        vecReduceSumTFn(((src1).subList(srcI, srcI + reduceSz)).asPtr(), dstV, reduceSz)
                     }
-                    return Result.Ok(dst)
+                    return RustResult.Ok<List<T>, Error>(dst)
                 }
                 for ((unstrIndex1, src2) in src1.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     var dstIndex1 = unstrIndex1
@@ -631,35 +570,44 @@ public class ReduceSum(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
-    public fun <T : WithDType> f(src: List<T>, srcL: Layout, zeroTFn: (Any?) -> Any?): Result<List<T>> = this.foldImpl(src, srcL, zeroTFn())
+    public override fun <T : WithDType<T>> f(src: List<T>, srcL: Layout, zeroTFn: () -> T): Result<List<T>> = this.foldImpl(src, srcL, zeroTFn())
 }
 
 public class Affine(
     public var field0: Double = 0.0,
     public var field1: Double = 0.0,
 ) : Map1 {
-    public fun <T : WithDType> f(vs: List<T>, layout: Layout, fromF64TFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(vs: List<T>, layout: Layout, fromF64TFn: (Double) -> T): Result<List<T>> {
         val mul = fromF64TFn(this.field0)
         val add = fromF64TFn(this.field1)
-        return Result.Ok(unaryMap(vs, layout, { v -> v * mul + add }))
+        return RustResult.Ok<List<T>, Error>(unaryMap(vs, layout, { v -> v * mul + add }))
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<Affine> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<Affine> {
+        public fun typeLayout(): TypeLayout<Affine> =
+            object : TypeLayout<Affine> {
                 override val alignBytes: Long = 8L
                 override val sizeBytes: Long = 16L
                 override fun readNative(addr: Long): Affine =
                     Affine(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.F64).readNative(addr),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.F64).readNative(addr + 8L),
+                        (PrimitiveLayouts.F64).readNative(addr),
+                        (PrimitiveLayouts.F64).readNative(addr + 8L),
                     )
                 override fun writeNative(addr: Long, value: Affine) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.F64).writeNative(addr, value.field0)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.F64).writeNative(addr + 8L, value.field1)
+                    (PrimitiveLayouts.F64).writeNative(addr, value.field0)
+                    (PrimitiveLayouts.F64).writeNative(addr + 8L, value.field1)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): Affine =
+                    Affine(
+                        (PrimitiveLayouts.F64).readBytes(buf, offset),
+                        (PrimitiveLayouts.F64).readBytes(buf, offset + 8),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: Affine) {
+                    (PrimitiveLayouts.F64).writeBytes(buf, offset, value.field0)
+                    (PrimitiveLayouts.F64).writeBytes(buf, offset + 8, value.field1)
                 }
             }
     }
@@ -669,28 +617,24 @@ public class AvgPool2D(
     public var field0: Pair<Int, Int> = Pair<Int, Int>(0, 0),
     public var field1: Pair<Int, Int> = Pair<Int, Int>(0, 0),
 ) : Map1 {
-    public fun <T : WithDType> f(src: List<T>, layout: Layout, fromF64TFn: (Any?) -> Any?, zeroTFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(src: List<T>, layout: Layout, fromF64TFn: (Double) -> T, zeroTFn: () -> T): Result<List<T>> {
         // https://pytorch.org/docs/stable/generated/torch.nn.AvgPool2d.html
         val (kH, kW) = this.field0
         val (sH, sW) = this.field1
-        val (bSz, c, h, w) =
-            when (val tryResult = layout.shape().dims4()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (bSz, c, h, w) = when (val tryResult = layout.shape().dims4()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val stride = layout.stride()
         val (strideH, strideW) = Pair(stride[2], stride[3])
         val hOut = (h - kH) / sH + 1
         val wOut = (w - kW) / sW + 1
         val srcIndex = layout.startOffset()
-        val dst = mutableListOf(zeroTFn(), bSz * c * hOut * wOut)
+        val dst = run { val repeatElem4 = zeroTFn(); MutableList(bSz * c * hOut * wOut) { repeatElem4 } }
         val scale = 1.0 / (kH * kW).toDouble()
         val scale1 = fromF64TFn(scale)
         for (bIdx in 0 until bSz) {
-            val dst1 = ((dst).slice(bIdx * c * hOut * wOut until dst.size))
+            val dst1 = dst.subList(bIdx * c * hOut * wOut, dst.size)
             val srcIndex1 = srcIndex + bIdx * stride[0]
             for (cIdx in 0 until c) {
-                val dst2 = ((dst1).slice(cIdx * hOut * wOut until dst1.size))
+                val dst2 = ((dst1).subList(cIdx * hOut * wOut, (dst1).size))
                 val srcIndex2 = srcIndex1 + cIdx * stride[1]
                 for (hIdx in 0 until hOut) {
                     for (wIdx in 0 until wOut) {
@@ -707,7 +651,7 @@ public class AvgPool2D(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 }
 
@@ -715,26 +659,22 @@ public class MaxPool2D(
     public var field0: Pair<Int, Int> = Pair<Int, Int>(0, 0),
     public var field1: Pair<Int, Int> = Pair<Int, Int>(0, 0),
 ) : Map1 {
-    public fun <T : WithDType> f(src: List<T>, layout: Layout): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(src: List<T>, layout: Layout): Result<List<T>> {
         // https://pytorch.org/docs/stable/generated/torch.nn.MaxPool2d.html
         val (kH, kW) = this.field0
         val (sH, sW) = this.field1
-        val (bSz, c, h, w) =
-            when (val tryResult = layout.shape().dims4()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (bSz, c, h, w) = when (val tryResult = layout.shape().dims4()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val stride = layout.stride()
         val (strideH, strideW) = Pair(stride[2], stride[3])
         val hOut = (h - kH) / sH + 1
         val wOut = (w - kW) / sW + 1
         val srcIndex = layout.startOffset()
-        val dst = mutableListOf(T.zero(), bSz * c * hOut * wOut)
+        val dst = run { val repeatElem5 = zero(); MutableList(bSz * c * hOut * wOut) { repeatElem5 } }
         for (bIdx in 0 until bSz) {
-            val dst1 = ((dst).slice(bIdx * c * hOut * wOut until dst.size))
+            val dst1 = dst.subList(bIdx * c * hOut * wOut, dst.size)
             val srcIndex1 = srcIndex + bIdx * stride[0]
             for (cIdx in 0 until c) {
-                val dst2 = ((dst1).slice(cIdx * hOut * wOut until dst1.size))
+                val dst2 = ((dst1).subList(cIdx * hOut * wOut, (dst1).size))
                 val srcIndex2 = srcIndex1 + cIdx * stride[1]
                 for (hIdx in 0 until hOut) {
                     for (wIdx in 0 until wOut) {
@@ -743,7 +683,7 @@ public class MaxPool2D(
                             for (n in 0 until kW) {
                                 val m1 = sH * hIdx + m
                                 val n1 = sW * wIdx + n
-                                if (largest < src[srcIndex2 + m1 * strideH + n1 * strideW]) {
+                                if ((kmCompareValues(largest, src[srcIndex2 + m1 * strideH + n1 * strideW]) < 0)) {
                                     largest = src[srcIndex2 + m1 * strideH + n1 * strideW]
                                 }
                             }
@@ -753,7 +693,7 @@ public class MaxPool2D(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 }
 
@@ -766,45 +706,48 @@ public class UpsampleNearest1D(
             value = v
         }
 
-    public fun <T : WithDType> f(src: List<T>, layout: Layout): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(src: List<T>, layout: Layout): Result<List<T>> {
         // Note: Specialized implementation for the case 2*sz?
         val dstSz = this.value
-        val (bSz, c, srcSz) =
-            when (val tryResult = layout.shape().dims3()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (bSz, c, srcSz) = when (val tryResult = layout.shape().dims3()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val stride = layout.stride()
         val strideSz = stride[2]
         val srcIndex = layout.startOffset()
         val scaleSz = srcSz.toDouble() / dstSz.toDouble()
-        val dst = mutableListOf(T.zero(), bSz * c * dstSz)
-        val srcIdxs = (0 until dstSz).map({ idx -> Int.min(srcSz - 1, (idx.toDouble() * scaleSz).toInt()) }).collect<Vec>()
+        val dst = run { val repeatElem6 = zero(); MutableList(bSz * c * dstSz) { repeatElem6 } }
+        val srcIdxs = (0 until dstSz).map({ idx -> minOf(srcSz - 1, (idx.toDouble() * scaleSz).toInt()) }).collect<Vec>()
         for (bIdx in 0 until bSz) {
-            val dst1 = ((dst).slice(bIdx * c * dstSz until dst.size))
+            val dst1 = dst.subList(bIdx * c * dstSz, dst.size)
             val srcIndex1 = srcIndex + bIdx * stride[0]
             for (cIdx in 0 until c) {
-                val dst2 = ((dst1).slice(cIdx * dstSz until dst1.size))
+                val dst2 = ((dst1).subList(cIdx * dstSz, (dst1).size))
                 val srcIndex2 = srcIndex1 + cIdx * stride[1]
                 for ((idx, srcIdx) in srcIdxs.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     dst2[idx] = src[srcIndex2 + srcIdx * strideSz]
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<UpsampleNearest1D> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<UpsampleNearest1D> {
-                override val alignBytes: Long = 8L
-                override val sizeBytes: Long = 8L
+        public fun typeLayout(): TypeLayout<UpsampleNearest1D> =
+            object : TypeLayout<UpsampleNearest1D> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 4L
                 override fun readNative(addr: Long): UpsampleNearest1D =
                     UpsampleNearest1D(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
                     )
                 override fun writeNative(addr: Long, value: UpsampleNearest1D) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.value)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.value)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): UpsampleNearest1D =
+                    UpsampleNearest1D(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: UpsampleNearest1D) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.value)
                 }
             }
     }
@@ -814,27 +757,23 @@ public class UpsampleNearest2D(
     public var field0: Int = 0,
     public var field1: Int = 0,
 ) : Map1 {
-    public fun <T : WithDType> f(src: List<T>, layout: Layout): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(src: List<T>, layout: Layout): Result<List<T>> {
         // Note: Specialized implementation for the case 2*h, 2*w?
         val (dstH, dstW) = Pair(this.field0, this.field1)
-        val (bSz, c, srcH, srcW) =
-            when (val tryResult = layout.shape().dims4()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (bSz, c, srcH, srcW) = when (val tryResult = layout.shape().dims4()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val stride = layout.stride()
         val (strideH, strideW) = Pair(stride[2], stride[3])
         val srcIndex = layout.startOffset()
         val scaleH = srcH.toDouble() / dstH.toDouble()
         val scaleW = srcW.toDouble() / dstW.toDouble()
-        val dst = mutableListOf(T.zero(), bSz * c * dstH * dstW)
-        val srcHIdxs = (0 until dstH).map({ hIdx -> Int.min(srcH - 1, (hIdx.toDouble() * scaleH).toInt()) }).collect<Vec>()
-        val srcWIdxs = (0 until dstW).map({ wIdx -> Int.min(srcW - 1, (wIdx.toDouble() * scaleW).toInt()) }).collect<Vec>()
+        val dst = run { val repeatElem7 = zero(); MutableList(bSz * c * dstH * dstW) { repeatElem7 } }
+        val srcHIdxs = (0 until dstH).map({ hIdx -> minOf(srcH - 1, (hIdx.toDouble() * scaleH).toInt()) }).collect<Vec>()
+        val srcWIdxs = (0 until dstW).map({ wIdx -> minOf(srcW - 1, (wIdx.toDouble() * scaleW).toInt()) }).collect<Vec>()
         for (bIdx in 0 until bSz) {
-            val dst1 = ((dst).slice(bIdx * c * dstH * dstW until dst.size))
+            val dst1 = dst.subList(bIdx * c * dstH * dstW, dst.size)
             val srcIndex1 = srcIndex + bIdx * stride[0]
             for (cIdx in 0 until c) {
-                val dst2 = ((dst1).slice(cIdx * dstH * dstW until dst1.size))
+                val dst2 = ((dst1).subList(cIdx * dstH * dstW, (dst1).size))
                 val srcIndex2 = srcIndex1 + cIdx * stride[1]
                 for ((hIdx, srcHIdx) in srcHIdxs.iter().mapIndexed { index, item -> Pair(index, item) }) {
                     for ((wIdx, srcWIdx) in srcWIdxs.iter().mapIndexed { index, item -> Pair(index, item) }) {
@@ -844,22 +783,31 @@ public class UpsampleNearest2D(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<UpsampleNearest2D> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<UpsampleNearest2D> {
-                override val alignBytes: Long = 8L
-                override val sizeBytes: Long = 16L
+        public fun typeLayout(): TypeLayout<UpsampleNearest2D> =
+            object : TypeLayout<UpsampleNearest2D> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 8L
                 override fun readNative(addr: Long): UpsampleNearest2D =
                     UpsampleNearest2D(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 8L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 4L),
                     )
                 override fun writeNative(addr: Long, value: UpsampleNearest2D) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.field0)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 8L, value.field1)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.field0)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 4L, value.field1)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): UpsampleNearest2D =
+                    UpsampleNearest2D(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 4),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: UpsampleNearest2D) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.field0)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 4, value.field1)
                 }
             }
     }
@@ -872,17 +820,13 @@ public class UpsampleBilinear2D(
     public var scaleHFactor: Double? = null,
     public var scaleWFactor: Double? = null,
 ) : Map1 {
-    public fun <T : WithDType> f(src: List<T>, layout: Layout, fromF64TFn: (Any?) -> Any?): Result<List<T>> {
-        val (batch, channels, heightIn, widthIn) =
-            when (val tryResult = layout.shape().dims4()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+    public override fun <T : WithDType<T>> f(src: List<T>, layout: Layout, fromF64TFn: (Double) -> T): Result<List<T>> {
+        val (batch, channels, heightIn, widthIn) = when (val tryResult = layout.shape().dims4()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val heightOut = this.targetH
         val widthOut = this.targetW
         // Early return for identity case
         if (heightIn == heightOut && widthIn == widthOut) {
-            return Result.Ok(src.toVec())
+            return RustResult.Ok<List<T>, Error>(src.toMutableList())
         }
         val stride = layout.stride()
         val srcOffset = layout.startOffset()
@@ -915,15 +859,13 @@ public class UpsampleBilinear2D(
                 } else {
                     0.0
                 }
-            } else {
-                when (val matchVal1 = this.scaleWFactor) {
-                    null -> {
-                        widthIn.toDouble() / widthOut.toDouble()
-                    }
-                    else -> {
-                        val scaleFactor1 = matchVal1
-                        1.0 / scaleFactor1
-                    }
+            } else when (val matchVal1 = this.scaleWFactor) {
+                null -> {
+                    widthIn.toDouble() / widthOut.toDouble()
+                }
+                else -> {
+                    val scaleFactor1 = matchVal1
+                    1.0 / scaleFactor1
                 }
             }
         // Precompute indices and weights for height
@@ -957,7 +899,7 @@ public class UpsampleBilinear2D(
             wIndices.add(Triple(w0, w1, weightW))
         }
         // Allocate output
-        val dst = mutableListOf(T.zero(), batch * channels * heightOut * widthOut)
+        val dst = run { val repeatElem8 = zero(); MutableList(batch * channels * heightOut * widthOut) { repeatElem8 } }
         // Perform bilinear interpolation
         for (b in 0 until batch) {
             for (c in 0 until channels) {
@@ -983,52 +925,44 @@ public class UpsampleBilinear2D(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 }
 
-public class Gather<I : IntDType>(
+public class Gather<I : IntDType<I>>(
     public var ids: List<I> = emptyList(),
     public var idsL: Layout = Layout(),
     public var dim: Int = 0,
 ) : Map1 {
-    public fun <T : WithDType> f(src: List<T>, srcL: Layout, maxValueIFn: (Any?) -> Any?, zeroTFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(src: List<T>, srcL: Layout, maxValueIFn: () -> I, zeroTFn: () -> T): Result<List<T>> {
         val ids =
             when (val matchVal = this.idsL.contiguousOffsets()) {
-                null ->
-                    when (val tryResult = Result.Err(Error.RequiresContiguous(op = "gather").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                null -> when (val tryResult = RustResult.Err<List<T>, Error>(Error.RequiresContiguous(op = "gather").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 else -> {
                     val a = matchVal.first
                     val b = matchVal.second
-                    ((this.ids).slice(a until b))
+                    ((this.ids).subList(a, b))
                 }
             }
         val src1 =
             when (val matchVal1 = srcL.contiguousOffsets()) {
-                null ->
-                    when (val tryResult = Result.Err(Error.RequiresContiguous(op = "gather").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                null -> when (val tryResult = RustResult.Err<List<T>, Error>(Error.RequiresContiguous(op = "gather").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 else -> {
                     val a1 = matchVal1.first
                     val b1 = matchVal1.second
-                    ((src).slice(a1 until b1))
+                    ((src).subList(a1, b1))
                 }
             }
         val dim = this.dim
         val idsDims = this.idsL.dims()
         val srcDims = srcL.dims()
         val dstLen: Int = idsDims.iter().product()
-        val dstLeftLen: Int = ((idsDims).slice(0 until dim)).iter().product()
+        val dstLeftLen: Int = ((idsDims).subList(0, dim)).iter().product()
         val dstDimLen = idsDims[dim]
-        val dstRightLen: Int = ((idsDims).slice(dim + 1 until idsDims.size)).iter().product()
+        val dstRightLen: Int = ((idsDims).subList(dim + 1, (idsDims).size)).iter().product()
         val srcDimLen = srcDims[dim]
-        val srcRightLen: Int = ((srcDims).slice(dim + 1 until srcDims.size)).iter().product()
-        val dst = mutableListOf(zeroTFn(), dstLen)
+        val srcRightLen: Int = ((srcDims).subList(dim + 1, (srcDims).size)).iter().product()
+        val dst = run { val repeatElem9 = zeroTFn(); MutableList(dstLen) { repeatElem9 } }
         for (leftI in 0 until dstLeftLen) {
             val startSrcIdx = leftI * srcRightLen * srcDimLen
             val startDstIdx = leftI * dstRightLen * dstDimLen
@@ -1042,10 +976,7 @@ public class Gather<I : IntDType>(
                     } else {
                         val index1 = index.asUsize()
                         if (index1 >= srcDimLen) {
-                            when (val tryResult = Result.Err(Error.InvalidIndex(index = index1, size = srcDimLen, op = "gather").bt())) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            }
+                            when (val tryResult = RustResult.Err<List<T>, Error>(Error.InvalidIndex(index = index1, size = srcDimLen, op = "gather").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                         }
                         val srcIdx = startSrcIdx + index1 * srcRightLen + rightI
                         dst[dstIdx] = src1[srcIdx]
@@ -1053,28 +984,24 @@ public class Gather<I : IntDType>(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 }
 
-public class IndexSelect<T : IntDType>(
+public class IndexSelect<T : IntDType<T>>(
     public var ids: List<T> = emptyList(),
     public var idsL: Layout = Layout(),
     public var dim: Int = 0,
 )
 
-public fun <I : IntDType, T : WithDType> IndexSelect<I>.f(src: List<T>, layout: Layout, maxValueIFn: (Any?) -> Any?, zeroTFn: (Any?) -> Any?): Result<List<T>> {
+public fun <I : IntDType<I>, T : WithDType<T>> IndexSelect<I>.f(src: List<T>, layout: Layout, maxValueIFn: () -> I, zeroTFn: () -> T): Result<List<T>> {
     val src1 =
         when (val matchVal = layout.contiguousOffsets()) {
-            null ->
-                when (val tryResult = Result.Err(Error.RequiresContiguous(op = "index-select").bt())) {
-                    is Result.Ok<*> -> tryResult.value
-                    is Result.Err<*> -> return Result.Err(tryResult.error)
-                }
+            null -> when (val tryResult = RustResult.Err<List<T>, Error>(Error.RequiresContiguous(op = "index-select").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
             else -> {
                 val a = matchVal.first
                 val b = matchVal.second
-                ((src).slice(a until b))
+                ((src).subList(a, b))
             }
         }
     val dim = this.dim
@@ -1088,10 +1015,7 @@ public fun <I : IntDType, T : WithDType> IndexSelect<I>.f(src: List<T>, layout: 
                 }
                 else -> {
                     val d = matchVal1
-                    when (val tryResult = Result.Err(Error.UnexpectedNumberOfDims(expected = 1, got = d.len(), shape = this.idsL.shape().clone()).bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = RustResult.Err<List<T>, Error>(Error.UnexpectedNumberOfDims(expected = 1, got = d.len(), shape = this.idsL.shape().clone()).bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 }
             }
         }
@@ -1100,9 +1024,9 @@ public fun <I : IntDType, T : WithDType> IndexSelect<I>.f(src: List<T>, layout: 
     val srcDim = dstDims[dim]
     dstDims[dim] = nIds1
     val dstLen: Int = dstDims.iter().product()
-    val leftLen: Int = ((dstDims).slice(0 until dim)).iter().product()
-    val rightLen: Int = ((dstDims).slice(dim + 1 until dstDims.size)).iter().product()
-    val dst = mutableListOf(zeroTFn(), dstLen)
+    val leftLen: Int = ((dstDims).subList(0, dim)).iter().product()
+    val rightLen: Int = ((dstDims).subList(dim + 1, (dstDims).size)).iter().product()
+    val dst = run { val repeatElem10 = zeroTFn(); MutableList(dstLen) { repeatElem10 } }
     for (leftI in 0 until leftLen) {
         val startSrcIdx = leftI * rightLen * srcDim
         val startDstIdx = leftI * rightLen * nIds1
@@ -1110,36 +1034,37 @@ public fun <I : IntDType, T : WithDType> IndexSelect<I>.f(src: List<T>, layout: 
             val startDstIdx1 = startDstIdx + i * rightLen
             val index = this.ids[this.idsL.startOffset() + strideIds * i]
             if (index == maxValueIFn()) {
-                ((dst).slice(startDstIdx1 until startDstIdx1 + rightLen)).fill(zeroTFn())
+                ((dst).subList(startDstIdx1, startDstIdx1 + rightLen)).fill(zeroTFn())
             } else {
                 val index1 = index.asUsize()
                 if (index1 >= srcDim) {
-                    when (val tryResult = Result.Err(Error.InvalidIndex(index = index1, size = srcDim, op = "index-select").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = RustResult.Err<List<T>, Error>(Error.InvalidIndex(index = index1, size = srcDim, op = "index-select").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 }
                 val startSrcIdx1 = startSrcIdx + index1 * rightLen
-                ((dst).slice(startDstIdx1 until startDstIdx1 + rightLen)).copyFromSlice(((src1).slice(startSrcIdx1 until startSrcIdx1 + rightLen)))
+                run { val dstTmp11 = dst; val srcTmp11 = ((src1).subList(startSrcIdx1, startSrcIdx1 + rightLen)); for (idxTmp11 in srcTmp11.indices) dstTmp11[(startDstIdx1) + idxTmp11] = srcTmp11[idxTmp11] }
             }
         }
     }
-    return Result.Ok(dst)
+    return RustResult.Ok<List<T>, Error>(dst)
 }
 
 public class Set : ElemUpdate {
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<Set> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<Set> {
+        public fun typeLayout(): TypeLayout<Set> =
+            object : TypeLayout<Set> {
                 override val alignBytes: Long = 1L
                 override val sizeBytes: Long = 0L
                 override fun readNative(addr: Long): Set =
                     Set()
                 override fun writeNative(addr: Long, value: Set) {
                 }
+                override fun readBytes(buf: ByteArray, offset: Int): Set =
+                    Set()
+                override fun writeBytes(buf: ByteArray, offset: Int, value: Set) {
+                }
             }
 
-        public fun <T : WithDType> f(dst: T, src: T) {
+        public fun <T : WithDType<T>> f(dst: T, src: T) {
             var dst1 = dst
             dst1 = src
         }
@@ -1148,75 +1073,67 @@ public class Set : ElemUpdate {
 
 public class Add : ElemUpdate {
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<Add> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<Add> {
+        public fun typeLayout(): TypeLayout<Add> =
+            object : TypeLayout<Add> {
                 override val alignBytes: Long = 1L
                 override val sizeBytes: Long = 0L
                 override fun readNative(addr: Long): Add =
                     Add()
                 override fun writeNative(addr: Long, value: Add) {
                 }
+                override fun readBytes(buf: ByteArray, offset: Int): Add =
+                    Add()
+                override fun writeBytes(buf: ByteArray, offset: Int, value: Add) {
+                }
             }
 
-        public fun <T : WithDType> f(dst: T, src: T) {
+        public fun <T : WithDType<T>> f(dst: T, src: T) {
             var dst1 = dst
             dst1 += src
         }
     }
 }
 
-public class Scatter<I : IntDType, M : ElemUpdate>(
+public class Scatter<I : IntDType<I>, M : ElemUpdate>(
     public var ids: List<I> = emptyList(),
     public var idsL: Layout = Layout(),
     public var dim: Int = 0,
     public var phantom: Unit = Unit,
 ) : Map2InPlace {
-    public fun <T : WithDType> f(dst: MutableList<T>, dstL: Layout, src: List<T>, srcL: Layout, maxValueIFn: (Any?) -> Any?, fMFn: (Any?) -> Any?): Result<Unit> {
+    public override fun <T : WithDType<T>> f(dst: MutableList<T>, dstL: Layout, src: List<T>, srcL: Layout, maxValueIFn: () -> I, fMFn: (T, T) -> Unit): Result<Unit> {
         val dst1 =
             when (val matchVal = dstL.contiguousOffsets()) {
-                null ->
-                    when (val tryResult = Result.Err(Error.RequiresContiguous(op = "scatter").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                null -> when (val tryResult = RustResult.Err<Unit, Error>(Error.RequiresContiguous(op = "scatter").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 else -> {
                     val o1 = matchVal.first
                     val o2 = matchVal.second
-                    ((dst).slice(o1 until o2))
+                    dst.subList(o1, o2)
                 }
             }
         val src1 =
             when (val matchVal1 = srcL.contiguousOffsets()) {
-                null ->
-                    when (val tryResult = Result.Err(Error.RequiresContiguous(op = "scatter").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                null -> when (val tryResult = RustResult.Err<Unit, Error>(Error.RequiresContiguous(op = "scatter").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 else -> {
                     val o11 = matchVal1.first
                     val o21 = matchVal1.second
-                    ((src).slice(o11 until o21))
+                    ((src).subList(o11, o21))
                 }
             }
         val dim = this.dim
         val idsDims = this.idsL.dims()
         val dstDims = dstL.dims()
         val dstDimLen = dstDims[dim]
-        val dstRightLen: Int = ((dstDims).slice(dim + 1 until dstDims.size)).iter().product()
-        val idsLeftLen: Int = ((idsDims).slice(0 until dim)).iter().product()
+        val dstRightLen: Int = ((dstDims).subList(dim + 1, (dstDims).size)).iter().product()
+        val idsLeftLen: Int = ((idsDims).subList(0, dim)).iter().product()
         val idsDimLen = idsDims[dim]
-        val idsRightLen: Int = ((idsDims).slice(dim + 1 until idsDims.size)).iter().product()
+        val idsRightLen: Int = ((idsDims).subList(dim + 1, (idsDims).size)).iter().product()
         val ids =
             when (val matchVal2 = this.idsL.contiguousOffsets()) {
-                null ->
-                    when (val tryResult = Result.Err(Error.RequiresContiguous(op = "scatter").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                null -> when (val tryResult = RustResult.Err<Unit, Error>(Error.RequiresContiguous(op = "scatter").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 else -> {
                     val a = matchVal2.first
                     val b = matchVal2.second
-                    ((this.ids).slice(a until b))
+                    ((this.ids).subList(a, b))
                 }
             }
         for (leftI in 0 until idsLeftLen) {
@@ -1232,54 +1149,47 @@ public class Scatter<I : IntDType, M : ElemUpdate>(
                     }
                     val index1 = index.asUsize()
                     if (index1 >= dstDimLen) {
-                        when (val tryResult = Result.Err(Error.InvalidIndex(index = index1, size = dstDimLen, op = "gather").bt())) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }
+                        when (val tryResult = RustResult.Err<Unit, Error>(Error.InvalidIndex(index = index1, size = dstDimLen, op = "gather").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                     }
                     val dstIdx = startDstIdx + index1 * dstRightLen + rightI
                     fMFn(dst1[dstIdx], src1[idsIdx])
                 }
             }
         }
-        return Result.Ok(Unit)
+        return RustResult.Ok<Unit, Error>(Unit)
     }
 
     public companion object {
-        public fun <I : IntDType, M : ElemUpdate> new(ids: List<I>, idsL: Layout, dim: Int): Scatter<I, M> = Scatter(ids = ids, idsL = idsL, dim = dim, phantom = Default.default())
+        public fun <I : IntDType<I>, M : ElemUpdate> new(ids: List<I>, idsL: Layout, dim: Int): Scatter<I, M> = Scatter(ids = ids, idsL = idsL, dim = dim, phantom = Unit)
 
         public val OP: String = "scatter"
     }
 }
 
-public class IndexAdd<I : IntDType>(
+public class IndexAdd<I : IntDType<I>>(
     public var ids: List<I> = emptyList(),
     public var dim: Int = 0,
 ) : Map2 {
     // https://pytorch.org/docs/stable/generated/torch.Tensor.index_add_.html#torch.Tensor.index_add_
     // v1, l1 -> self
-    public fun <T : WithDType> f(v1: List<T>, l1: Layout, src: List<T>, srcL: Layout, maxValueIFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(v1: List<T>, l1: Layout, src: List<T>, srcL: Layout, maxValueIFn: () -> I): Result<List<T>> {
         val dstLen = l1.shape().elemCount()
-        val dst = mutableListOf(T.zero(), dstLen)
+        val dst = run { val repeatElem12 = zero(); MutableList((dstLen).toInt()) { repeatElem12 } }
         copyStridedSrc(v1, dst, 0, l1)
         val src1 =
             when (val matchVal = srcL.contiguousOffsets()) {
-                null ->
-                    when (val tryResult = Result.Err(Error.RequiresContiguous(op = "index-add").bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                null -> when (val tryResult = RustResult.Err<List<T>, Error>(Error.RequiresContiguous(op = "index-add").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 else -> {
                     val o1 = matchVal.first
                     val o2 = matchVal.second
-                    ((src).slice(o1 until o2))
+                    ((src).subList(o1, o2))
                 }
             }
         val dim = this.dim
         val maxIdx = l1.dims()[dim]
-        val preDim = ((srcL.dims()).slice(0 until dim)).iter().product<Int>()
+        val preDim = ((srcL.dims()).subList(0, dim)).iter().product<Int>()
         val srcDimSz = srcL.dims()[dim]
-        val postDim = ((srcL.dims()).slice(dim + 1 until srcL.dims().size)).iter().product<Int>()
+        val postDim = ((srcL.dims()).subList(dim + 1, (srcL.dims()).size)).iter().product<Int>()
         if (dim == 0) {
             for ((srcIdx, dstIdx) in this.ids.mapIndexed { index, item -> Pair(index, item) }) {
                 if (dstIdx == maxValueIFn()) {
@@ -1287,15 +1197,12 @@ public class IndexAdd<I : IntDType>(
                 }
                 val dstIdx1 = dstIdx.asUsize()
                 if (dstIdx1 >= maxIdx) {
-                    when (val tryResult = Result.Err(Error.InvalidIndex(index = dstIdx1, op = "index-add", size = maxIdx))) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = RustResult.Err<List<T>, Error>(Error.InvalidIndex(index = dstIdx1, op = "index-add", size = maxIdx))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 }
                 val srcIdx1 = srcIdx * postDim
                 val dstIdx2 = dstIdx1 * postDim
-                val src2 = ((src1).slice(srcIdx1 until srcIdx1 + postDim))
-                val dst1 = ((dst).slice(dstIdx2 until dstIdx2 + postDim))
+                val src2 = ((src1).subList(srcIdx1, srcIdx1 + postDim))
+                val dst1 = dst.subList(dstIdx2, dstIdx2 + postDim)
                 for ((d, s) in (dst1.iterMut().zip(src2.iter()))) {
                     d += s
                 }
@@ -1307,23 +1214,20 @@ public class IndexAdd<I : IntDType>(
                 }
                 val dstIdx4 = dstIdx3.asUsize()
                 if (dstIdx4 >= maxIdx) {
-                    when (val tryResult = Result.Err(Error.InvalidIndex(index = dstIdx4, op = "index-add", size = maxIdx))) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = RustResult.Err<List<T>, Error>(Error.InvalidIndex(index = dstIdx4, op = "index-add", size = maxIdx))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
                 }
                 for (preI in 0 until preDim) {
                     val preSrcI = (preI * srcDimSz + srcIdx2) * postDim
                     val preDstI = (preI * maxIdx + dstIdx4) * postDim
-                    val src3 = ((src1).slice(preSrcI until preSrcI + postDim))
-                    val dst2 = ((dst).slice(preDstI until preDstI + postDim))
+                    val src3 = ((src1).subList(preSrcI, preSrcI + postDim))
+                    val dst2 = dst.subList(preDstI, preDstI + postDim)
                     for ((d1, s1) in (dst2.iterMut().zip(src3.iter()))) {
                         d1 += s1
                     }
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
@@ -1340,26 +1244,18 @@ public class Conv1D(
             value = v
         }
 
-    public fun <T : WithDType> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: (Any?) -> Any?, vecDotTFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: () -> T, vecDotTFn: (ConstPtr, ConstPtr, MutPtr, Int) -> Unit): Result<List<T>> {
         val p = this.value
-        val inp1 = ((inp).slice(inpL.startOffset() until inp.size))
-        val k1 = ((k).slice(kL.startOffset() until k.size))
-        val (inpS0, inpS1, inpS2) =
-            when (val tryResult = dims3(inpL.stride())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
-        val (kS0, kS1, kS2) =
-            when (val tryResult = dims3(kL.stride())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val inp1 = ((inp).subList(inpL.startOffset(), (inp).size))
+        val k1 = ((k).subList(kL.startOffset(), (k).size))
+        val (inpS0, inpS1, inpS2) = when (val tryResult = dims3(inpL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+        val (kS0, kS1, kS2) = when (val tryResult = dims3(kL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val lOut = p.lOut()
         val dstElems = p.cOut * lOut * p.bSize
         // The output shape is [bSize, cOut, lOut]
-        val dst = mutableListOf(zeroTFn(), dstElems)
+        val dst = run { val repeatElem13 = zeroTFn(); MutableList(dstElems) { repeatElem13 } }
         // Note: Avoid making this copy if `inp` already has the appropriate layout.
-        val inpCont = mutableListOf(zeroTFn(), p.bSize * p.cIn * p.lIn)
+        val inpCont = run { val repeatElem14 = zeroTFn(); MutableList(p.bSize * p.cIn * p.lIn) { repeatElem14 } }
         for (bIdx in 0 until p.bSize) {
             for (srcL in 0 until p.lIn) {
                 for (srcCIdx in 0 until p.cIn) {
@@ -1381,7 +1277,7 @@ public class Conv1D(
                             continue
                         }
                         val srcL2 = srcL1 - p.padding
-                        val inpCont1 = ((inpCont).slice(bIdx1 * p.lIn * p.cIn + srcL2 * p.cIn until inpCont.size))
+                        val inpCont1 = ((inpCont).subList(bIdx1 * p.lIn * p.cIn + srcL2 * p.cIn, (inpCont).size))
                         check(inpCont1.len() >= p.cIn)
                         check(kCont.len() >= p.cIn)
                         val d = zeroTFn()
@@ -1392,18 +1288,13 @@ public class Conv1D(
                         // location.
                         run {
                             val ptr = mutPtrFromRustCast(dstP.add(dstIdx2))
-                            (ptr).let { targetPtr ->
-                                val targetLayout = ObjectSlotLayout<T>()
-                                var currentValue = targetLayout.readNative(targetPtr.rawAddress)
-                                currentValue += (d)
-                                targetLayout.writeNative(targetPtr.rawAddress, currentValue)
-                            }
+                            (ptr).let { targetPtr -> val targetLayout = UnresolvedTypeLayout<T>(); var currentValue = targetLayout.readNative(targetPtr.rawAddress); currentValue += (d); targetLayout.writeNative(targetPtr.rawAddress, currentValue) }
                         }
                     }
                 }
             })
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
@@ -1419,24 +1310,19 @@ public class Im2Col1D(
 ) : Map1 {
     public fun lOut(l: Int): Int = (l + 2 * this.padding - this.dilation * (this.lK - 1) - 1) / this.stride + 1
 
-    public fun <T : WithDType> f(vs: List<T>, layout: Layout): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(vs: List<T>, layout: Layout): Result<List<T>> {
         val lK = this.lK
         val stride = this.stride
         val dilation = this.dilation
         val padding = this.padding
-        val (b, c, l) =
-            when (val tryResult = layout.shape().dims3()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (b, c, l) = when (val tryResult = layout.shape().dims3()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val lOut = this.lOut(l)
-        val src = ((vs).slice(layout.startOffset() until vs.size))
-        val dst = mutableListOf(T.zero(), b * lOut * c * lK)
-        val (srcS0, srcS1, srcS2) =
-            run {
-                val s = layout.stride()
-                Triple(s[0], s[1], s[2])
-            }
+        val src = ((vs).subList(layout.startOffset(), (vs).size))
+        val dst = run { val repeatElem15 = zero(); MutableList(b * lOut * c * lK) { repeatElem15 } }
+        val (srcS0, srcS1, srcS2) = run {
+            val s = layout.stride()
+            Triple(s[0], s[1], s[2])
+        }
         // Note: provide specialized kernels for the common use cases.
         // - lK = 1
         // - padding = 0
@@ -1463,26 +1349,39 @@ public class Im2Col1D(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<Im2Col1D> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<Im2Col1D> {
-                override val alignBytes: Long = 8L
-                override val sizeBytes: Long = 32L
+        public fun typeLayout(): TypeLayout<Im2Col1D> =
+            object : TypeLayout<Im2Col1D> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 16L
                 override fun readNative(addr: Long): Im2Col1D =
                     Im2Col1D(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 8L),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 16L),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 24L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 4L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 8L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 12L),
                     )
                 override fun writeNative(addr: Long, value: Im2Col1D) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.lK)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 8L, value.stride)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 16L, value.dilation)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 24L, value.padding)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.lK)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 4L, value.stride)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 8L, value.dilation)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 12L, value.padding)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): Im2Col1D =
+                    Im2Col1D(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 4),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 8),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 12),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: Im2Col1D) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.lK)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 4, value.stride)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 8, value.dilation)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 12, value.padding)
                 }
             }
     }
@@ -1501,25 +1400,20 @@ public class Im2Col(
         return Pair(hOut, wOut)
     }
 
-    public fun <T : WithDType> f(vs: List<T>, layout: Layout): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(vs: List<T>, layout: Layout): Result<List<T>> {
         val hK = this.hK
         val wK = this.wK
         val stride = this.stride
         val dilation = this.dilation
         val padding = this.padding
-        val (b, c, h, w) =
-            when (val tryResult = layout.shape().dims4()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (b, c, h, w) = when (val tryResult = layout.shape().dims4()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val (hOut, wOut) = this.hwOut(h, w)
-        val src = ((vs).slice(layout.startOffset() until vs.size))
-        val dst = mutableListOf(T.zero(), b * hOut * wOut * c * hK * wK)
-        val (srcS0, srcS1, srcS2, srcS3) =
-            run {
-                val s = layout.stride()
-                listOf(s[0], s[1], s[2], s[3])
-            }
+        val src = ((vs).subList(layout.startOffset(), (vs).size))
+        val dst = run { val repeatElem16 = zero(); MutableList(b * hOut * wOut * c * hK * wK) { repeatElem16 } }
+        val (srcS0, srcS1, srcS2, srcS3) = run {
+            val s = layout.stride()
+            listOf(s[0], s[1], s[2], s[3])
+        }
         // Note: provide specialized kernels for the common use cases.
         // - hK = wK = 1
         // - padding = 0
@@ -1558,28 +1452,43 @@ public class Im2Col(
                 }
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<Im2Col> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<Im2Col> {
-                override val alignBytes: Long = 8L
-                override val sizeBytes: Long = 40L
+        public fun typeLayout(): TypeLayout<Im2Col> =
+            object : TypeLayout<Im2Col> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 20L
                 override fun readNative(addr: Long): Im2Col =
                     Im2Col(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 8L),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 16L),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 24L),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + 32L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 4L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 8L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 12L),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 16L),
                     )
                 override fun writeNative(addr: Long, value: Im2Col) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.hK)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 8L, value.wK)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 16L, value.stride)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 24L, value.dilation)
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + 32L, value.padding)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.hK)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 4L, value.wK)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 8L, value.stride)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 12L, value.dilation)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 16L, value.padding)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): Im2Col =
+                    Im2Col(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 4),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 8),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 12),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 16),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: Im2Col) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.hK)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 4, value.wK)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 8, value.stride)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 12, value.dilation)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 16, value.padding)
                 }
             }
     }
@@ -1588,15 +1497,11 @@ public class Im2Col(
 public class Col2Im1D(
     public var stride: Int = 0,
 ) : Map1 {
-    public fun <T : WithDType> f(col: List<T>, l: Layout): Result<List<T>> {
-        val (bSize, lIn, cOut, kSize) =
-            when (val tryResult = l.shape().dims4()) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+    public override fun <T : WithDType<T>> f(col: List<T>, l: Layout): Result<List<T>> {
+        val (bSize, lIn, cOut, kSize) = when (val tryResult = l.shape().dims4()) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val stride = this.stride
         val lOut = (lIn - 1) * stride + kSize
-        val im = mutableListOf(T.zero(), bSize * cOut * lOut)
+        val im = run { val repeatElem17 = zero(); MutableList(bSize * cOut * lOut) { repeatElem17 } }
         val (dstS0, dstS1) = Pair(cOut * lOut, lOut)
         val (srcS0, srcS1, srcS2) = Triple(cOut * kSize * lIn, cOut * kSize, kSize)
         for (lInI in 0 until lIn) {
@@ -1611,20 +1516,27 @@ public class Col2Im1D(
                 }
             }
         }
-        return Result.Ok(im)
+        return RustResult.Ok<List<T>, Error>(im)
     }
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<Col2Im1D> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<Col2Im1D> {
-                override val alignBytes: Long = 8L
-                override val sizeBytes: Long = 8L
+        public fun typeLayout(): TypeLayout<Col2Im1D> =
+            object : TypeLayout<Col2Im1D> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 4L
                 override fun readNative(addr: Long): Col2Im1D =
                     Col2Im1D(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
                     )
                 override fun writeNative(addr: Long, value: Col2Im1D) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.stride)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.stride)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): Col2Im1D =
+                    Col2Im1D(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: Col2Im1D) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.stride)
                 }
             }
     }
@@ -1639,29 +1551,21 @@ public class ConvTranspose1D(
             value = v
         }
 
-    public fun <T : WithDType> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: (Any?) -> Any?, vecDotTFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: () -> T, vecDotTFn: (ConstPtr, ConstPtr, MutPtr, Int) -> Unit): Result<List<T>> {
         val p = this.value
-        val inp1 = ((inp).slice(inpL.startOffset() until inp.size))
-        val k1 = ((k).slice(kL.startOffset() until k.size))
-        val (inpS0, inpS1, inpS2) =
-            when (val tryResult = dims3(inpL.stride())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
-        val (kS0, kS1, kS2) =
-            when (val tryResult = dims3(kL.stride())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val inp1 = ((inp).subList(inpL.startOffset(), (inp).size))
+        val k1 = ((k).subList(kL.startOffset(), (k).size))
+        val (inpS0, inpS1, inpS2) = when (val tryResult = dims3(inpL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+        val (kS0, kS1, kS2) = when (val tryResult = dims3(kL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val lOut = p.lOut()
         // Output shape: [bSize, cOut, lOut].
         val dstElems = p.cOut * lOut * p.bSize
-        val dst = mutableListOf(zeroTFn(), dstElems)
+        val dst = run { val repeatElem18 = zeroTFn(); MutableList(dstElems) { repeatElem18 } }
         val dstS0 = p.cOut * lOut
         val dstS1 = lOut
         val dstS2 = 1
         // Note: Avoid making this copy if `inp` already has the appropriate layout.
-        val inpCont = mutableListOf(zeroTFn(), p.bSize * p.cIn * p.lIn)
+        val inpCont = run { val repeatElem19 = zeroTFn(); MutableList(p.bSize * p.cIn * p.lIn) { repeatElem19 } }
         val contS0 = p.lIn * p.cIn
         val contS1 = p.cIn
         for (bIdx in 0 until p.bSize) {
@@ -1684,7 +1588,7 @@ public class ConvTranspose1D(
                         }
                         val outIdx1 = outIdx - p.padding
                         if (outIdx1 < lOut) {
-                            val inpCont1 = ((inpCont).slice(bIdx1 * contS0 + lIdx1 * contS1 until inpCont.size))
+                            val inpCont1 = ((inpCont).subList(bIdx1 * contS0 + lIdx1 * contS1, (inpCont).size))
                             val dstIdx1 = bIdx1 * dstS0 + outIdx1 * dstS2 + dstCIdx * dstS1
                             val d = zeroTFn()
                             vecDotTFn(inpCont1.asPtr(), kCont.asPtr(), d, p.cIn)
@@ -1694,19 +1598,14 @@ public class ConvTranspose1D(
                             // write at the same location.
                             run {
                                 val ptr = mutPtrFromRustCast(dstP.add(dstIdx1))
-                                (ptr).let { targetPtr ->
-                                    val targetLayout = ObjectSlotLayout<T>()
-                                    var currentValue = targetLayout.readNative(targetPtr.rawAddress)
-                                    currentValue += (d)
-                                    targetLayout.writeNative(targetPtr.rawAddress, currentValue)
-                                }
+                                (ptr).let { targetPtr -> val targetLayout = UnresolvedTypeLayout<T>(); var currentValue = targetLayout.readNative(targetPtr.rawAddress); currentValue += (d); targetLayout.writeNative(targetPtr.rawAddress, currentValue) }
                             }
                         }
                     }
                 }
             })
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
@@ -1723,29 +1622,21 @@ public class ConvTranspose2D(
             value = v
         }
 
-    public fun <T : WithDType> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: (Any?) -> Any?, vecDotTFn: (Any?) -> Any?): Result<List<T>> {
+    public override fun <T : WithDType<T>> f(inp: List<T>, inpL: Layout, k: List<T>, kL: Layout, zeroTFn: () -> T, vecDotTFn: (ConstPtr, ConstPtr, MutPtr, Int) -> Unit): Result<List<T>> {
         val p = this.value
-        val inp1 = ((inp).slice(inpL.startOffset() until inp.size))
-        val (inpS0, inpS1, inpS2, inpS3) =
-            when (val tryResult = dims4(inpL.stride())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
-        val k1 = ((k).slice(kL.startOffset() until k.size))
-        val (kS0, kS1, kS2, kS3) =
-            when (val tryResult = dims4(kL.stride())) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val inp1 = ((inp).subList(inpL.startOffset(), (inp).size))
+        val (inpS0, inpS1, inpS2, inpS3) = when (val tryResult = dims4(inpL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
+        val k1 = ((k).subList(kL.startOffset(), (k).size))
+        val (kS0, kS1, kS2, kS3) = when (val tryResult = dims4(kL.stride())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val (outH, outW) = Pair(p.outH(), p.outW())
         // Output shape: [bSize, cOut, outH, outW].
-        val dst = mutableListOf(zeroTFn(), p.bSize * p.cOut * outH * outW)
+        val dst = run { val repeatElem20 = zeroTFn(); MutableList(p.bSize * p.cOut * outH * outW) { repeatElem20 } }
         val dstS0 = p.cOut * outH * outW
         val dstS1 = outH * outW
         val dstS2 = outW
         val dstS3 = 1
         // Note: Avoid making this copy if `inp` already has the appropriate layout.
-        val inpCont = mutableListOf(zeroTFn(), p.bSize * p.cIn * p.iH * p.iW)
+        val inpCont = run { val repeatElem21 = zeroTFn(); MutableList(p.bSize * p.cIn * p.iH * p.iW) { repeatElem21 } }
         val contS0 = p.iH * p.iW * p.cIn
         val contS1 = p.iW * p.cIn
         val contS2 = p.cIn
@@ -1764,11 +1655,9 @@ public class ConvTranspose2D(
             for (kX in 0 until p.kW) {
                 (0 until p.cOut).intoParIter().forEach({ dstCIdx ->
                     val kCont =
-                        (0 until p.cIn)
-                            .map({ cInIdx ->
-                                k1[cInIdx * kS0 + dstCIdx * kS1 + kY * kS2 + kX * kS3]
-                            })
-                            .collect<Vec>()
+                        (0 until p.cIn).map({ cInIdx ->
+                            k1[cInIdx * kS0 + dstCIdx * kS1 + kY * kS2 + kX * kS3]
+                        }).collect<Vec>()
                     for (bIdx1 in 0 until p.bSize) {
                         for (inpY in 0 until p.iH) {
                             for (inpX in 0 until p.iW) {
@@ -1780,7 +1669,7 @@ public class ConvTranspose2D(
                                 val outX1 = outX - p.padding
                                 val outY1 = outY - p.padding
                                 if (outX1 < outW && outY1 < outH) {
-                                    val inpCont1 = ((inpCont).slice(bIdx1 * contS0 + inpY * contS1 + inpX * contS2 until inpCont.size))
+                                    val inpCont1 = ((inpCont).subList(bIdx1 * contS0 + inpY * contS1 + inpX * contS2, (inpCont).size))
                                     val dstIdx1 = bIdx1 * dstS0 + outY1 * dstS2 + outX1 * dstS3 + dstCIdx * dstS1
                                     val d = zeroTFn()
                                     vecDotTFn(inpCont1.asPtr(), kCont.asPtr(), d, p.cIn)
@@ -1790,12 +1679,7 @@ public class ConvTranspose2D(
                                     // write at the same location.
                                     run {
                                         val ptr = mutPtrFromRustCast(dstP.add(dstIdx1))
-                                        (ptr).let { targetPtr ->
-                                            val targetLayout = ObjectSlotLayout<T>()
-                                            var currentValue = targetLayout.readNative(targetPtr.rawAddress)
-                                            currentValue += (d)
-                                            targetLayout.writeNative(targetPtr.rawAddress, currentValue)
-                                        }
+                                        (ptr).let { targetPtr -> val targetLayout = UnresolvedTypeLayout<T>(); var currentValue = targetLayout.readNative(targetPtr.rawAddress); currentValue += (d); targetLayout.writeNative(targetPtr.rawAddress, currentValue) }
                                     }
                                 }
                             }
@@ -1804,7 +1688,7 @@ public class ConvTranspose2D(
                 })
             }
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {
@@ -1830,7 +1714,7 @@ public class MatMul(
         val (b, m, n, k) = this.value
         val aSkip: Int =
             run {
-                val matchVal = ((lhsStride).slice(0 until rank - 2))
+                val matchVal = ((lhsStride).subList(0, rank - 2))
                 when {
                     matchVal.size == 2 && matchVal[0] == matchVal[1] * lhsL.dims()[1] -> {
                         val s1 = matchVal[0]
@@ -1850,16 +1734,12 @@ public class MatMul(
                         stride3
                     }
                     matchVal.isEmpty() -> m * k
-                    else ->
-                        when (val tryResult = Result.Err(this.stridingError(lhsL, rhsL, "non-contiguous lhs"))) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }
+                    else -> when (val tryResult = RustResult.Err<Pair<Int, Int>, Error>(this.stridingError(lhsL, rhsL, "non-contiguous lhs"))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Pair<Int, Int>, Error>(tryResult.errValue()) }
                 }
             }
         val bSkip: Int =
             run {
-                val matchVal1 = ((rhsStride).slice(0 until rank - 2))
+                val matchVal1 = ((rhsStride).subList(0, rank - 2))
                 when {
                     matchVal1.size == 2 && matchVal1[0] == matchVal1[1] * rhsL.dims()[1] -> {
                         val s11 = matchVal1[0]
@@ -1879,28 +1759,20 @@ public class MatMul(
                         stride7
                     }
                     matchVal1.isEmpty() -> n * k
-                    else ->
-                        when (val tryResult = Result.Err(this.stridingError(lhsL, rhsL, "non-contiguous rhs"))) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        }
+                    else -> when (val tryResult = RustResult.Err<Pair<Int, Int>, Error>(this.stridingError(lhsL, rhsL, "non-contiguous rhs"))) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Pair<Int, Int>, Error>(tryResult.errValue()) }
                 }
             }
-        return Result.Ok(Pair(aSkip, bSkip))
+        return RustResult.Ok<Pair<Int, Int>, Error>(Pair(aSkip, bSkip))
     }
 
-    public fun <T> f(lhs: List<T>, lhsL: Layout, rhs: List<T>, rhsL: Layout, zeroTFn: (Any?) -> Any?, oneTFn: (Any?) -> Any?): Result<List<T>> where T : WithDType, T : Num {
+    public override fun <T> f(lhs: List<T>, lhsL: Layout, rhs: List<T>, rhsL: Layout, zeroTFn: () -> T, oneTFn: () -> T): Result<List<T>> where T : WithDType<T>, T : Num {
         when (T.DTYPE) {
-            DType.f16, DType.f32, DType.f64 -> {}
-            else ->
-                when (val tryResult = Result.Err(Error.UnsupportedDTypeForOp(T.DTYPE, "matmul").bt())) {
-                    is Result.Ok<*> -> tryResult.value
-                    is Result.Err<*> -> return Result.Err(tryResult.error)
-                }
+            DType.F16, DType.F32, DType.F64 -> {}
+            else -> when (val tryResult = RustResult.Err<List<T>, Error>(Error.UnsupportedDTypeForOp(T.DTYPE, "matmul").bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         }
         val (b, m, n, k) = this.value
-        val lhs1 = ((lhs).slice(lhsL.startOffset() until lhs.size))
-        val rhs1 = ((rhs).slice(rhsL.startOffset() until rhs.size))
+        val lhs1 = ((lhs).subList(lhsL.startOffset(), (lhs).size))
+        val rhs1 = ((rhs).subList(rhsL.startOffset(), (rhs).size))
         val lhsStride = lhsL.stride()
         val rhsStride = rhsL.stride()
         val rank = lhsStride.len()
@@ -1908,17 +1780,13 @@ public class MatMul(
         val lhsRs = lhsStride[rank - 2]
         val rhsCs = rhsStride[rank - 1]
         val rhsRs = rhsStride[rank - 2]
-        val (aSkip, bSkip) =
-            when (val tryResult = this.abSkip(lhsL, rhsL)) {
-                is Result.Ok<*> -> tryResult.value
-                is Result.Err<*> -> return Result.Err(tryResult.error)
-            }
+        val (aSkip, bSkip) = when (val tryResult = this.abSkip(lhsL, rhsL)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<List<T>, Error>(tryResult.errValue()) }
         val cSkip: Int = m * n
         val dstShape: Shape = Pair(m, n).into()
         val dstStrides = dstShape.strideContiguous()
         val dstRs = dstStrides[0]
         val dstCs = dstStrides[1]
-        val dst = mutableListOf(zeroTFn(), b * m * n)
+        val dst = run { val repeatElem22 = zeroTFn(); MutableList((b * m * n).toInt()) { repeatElem22 } }
         val numThreads = getNumThreads()
         val parallelism =
             if (numThreads > 1) {
@@ -1942,12 +1810,12 @@ public class MatMul(
                 listOf(b, m, n, k)
             }
         for (step in 0 until b1) {
-            val lhsP = ((lhs1).slice(step * aSkip until lhs1.size))
-            val rhsP = ((rhs1).slice(step * bSkip until rhs1.size))
-            val dstP = ((dst).slice(step * cSkip until dst.size))
+            val lhsP = ((lhs1).subList(step * aSkip, (lhs1).size))
+            val rhsP = ((rhs1).subList(step * bSkip, (rhs1).size))
+            val dstP = dst.subList(step * cSkip, dst.size)
             gemm(m1, n1, k1, dstP.asMutPtr(), dstCs.toInt(), dstRs.toInt(), false, lhsP.asPtr(), lhsCs.toInt(), lhsRs.toInt(), rhsP.asPtr(), rhsCs.toInt(), rhsRs.toInt(), zeroTFn(), oneTFn(), false, false, false, parallelism)
         }
-        return Result.Ok(dst)
+        return RustResult.Ok<List<T>, Error>(dst)
     }
 
     public companion object {

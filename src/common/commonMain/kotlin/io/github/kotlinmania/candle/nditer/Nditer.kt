@@ -2,8 +2,14 @@
 package io.github.kotlinmania.candle.nditer
 
 import io.github.kotlinmania.candle.layout.Layout
+import io.github.kotlinmania.rustlang.core.mem.PrimitiveArrayLayouts
 import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
 import io.github.kotlinmania.rustlang.core.mem.TypeLayout
+import io.github.kotlinmania.rustlang.core.mem.alignUpBytes
+import io.github.kotlinmania.rustlang.core.mem.fixedListTypeLayout
+import io.github.kotlinmania.rustlang.core.ptr.writeBytes
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
 
 /**
  * Maximum tensor rank supported by [NdIter].
@@ -18,8 +24,17 @@ public val MAX_DIMS: Int = 8
  * `[Int; N]`, one base offset per layout, for one inner slice of `innerSize`
  * elements. Callers iterate that slice using `innerStrides`:
  *
- * ```kotlin
- * val ndIter = NdIter.new([lhsL, rhsL]); val innerSize = ndIter.innerSize; val [innerLs, innerRs] = ndIter.innerStrides; for [lhsOff, rhsOff] in ndIter { for i in 0 .. innerSize { val lhs = lhsBuf[lhsOff + i * innerLs]; val rhs = rhsBuf[rhsOff + i * innerRs]; ... } }
+ * ```ignore
+ * let ndIter = NdIter.new([lhsL, rhsL]);
+ * let innerSize = ndIter.innerSize;
+ * let [innerLs, innerRs] = ndIter.innerStrides;
+ * for [lhsOff, rhsOff] in ndIter {
+ *     for i in 0..innerSize {
+ *         let lhs = lhsBuf[lhsOff + i * innerLs];
+ *         let rhs = rhsBuf[rhsOff + i * innerRs];
+ *         ...
+ *     }
+ * }
  * ```
  *
  * Note: `innerStrides[n]` can be 1 contiguous, but also 0 (broadcast/scalar) or > 1 (non-contiguous),
@@ -39,15 +54,16 @@ public class NdIter(
     public var coords: IntArray = IntArray(MAX_DIMS),
     public var remaining: Int = 0,
 ) : Iterable<IntArray> {
-    override fun iterator(): kotlin.collections.Iterator<IntArray> =
-        object : AbstractIterator<IntArray>() {
-            override fun computeNext() {
-                when (val v = this@NdIter.next()) {
-                    null -> done()
-                    else -> setNext(v)
-                }
+    public val n: Int = 0
+
+    override fun iterator(): Iterator<IntArray> = object : AbstractIterator<IntArray>() {
+        override fun computeNext() {
+            when (val v = this@NdIter.next()) {
+                null -> done()
+                else -> setNext(v)
             }
         }
+    }
 
     public fun next(): IntArray? {
         if (this.remaining == 0) {
@@ -76,7 +92,7 @@ public class NdIter(
             this.remaining = 0
             return null
         }
-        val total = ((this.outerDims).slice(0 until this.outerLen)).iter().product<Int>()
+        val total = ((this.outerDims).sliceArray(0 until this.outerLen)).iter().product<Int>()
         var position = total - this.remaining + n
         this.offsets = this.startOffsets
         this.coords = IntArray(MAX_DIMS) { 0 }
@@ -95,122 +111,74 @@ public class NdIter(
     public fun sizeHint(): Pair<Int, Int?> = Pair(this.remaining, this.remaining)
 
     public companion object {
-        public fun typeLayout(): io.github.kotlinmania.rustlang.core.mem.TypeLayout<NdIter> =
-            object : io.github.kotlinmania.rustlang.core.mem.TypeLayout<NdIter> {
-                override val alignBytes: Long = 8L
-                private val off2: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((8L + ((N).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).strideBytes)), 8L)
-                private val off3: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off2 + ((MAX_DIMS).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).strideBytes)), 8L)
-                private val off4: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes(
-                            (
-                                off3 + (
-                                    (N).toLong() *
-                                        (
-                                            io.github.kotlinmania.rustlang.core.mem
-                                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt())
-                                        ).strideBytes
-                                )
-                            ),
-                            8L,
-                        )
-                private val off5: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off4 + 8L), 8L)
-                private val off6: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off5 + ((N).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).strideBytes)), 8L)
-                private val off7: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off6 + ((N).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).strideBytes)), 8L)
-                private val off8: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off7 + ((MAX_DIMS).toLong() * (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).strideBytes)), 8L)
-                override val sizeBytes: Long =
-                    io.github.kotlinmania.rustlang.core.mem
-                        .alignUpBytes((off8 + 8L), 8L)
+        public fun typeLayout(n: Int = 0): TypeLayout<NdIter> =
+            object : TypeLayout<NdIter> {
+                override val alignBytes: Long = 4L
+                private val off2: Long = alignUpBytes((4L + ((n).toLong() * (PrimitiveLayouts.USIZE32).strideBytes)), 4L)
+                private val off3: Long = alignUpBytes((off2 + ((MAX_DIMS).toLong() * (PrimitiveLayouts.USIZE32).strideBytes)), 4L)
+                private val off4: Long = alignUpBytes((off3 + ((n).toLong() * (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).strideBytes)), 4L)
+                private val off5: Long = alignUpBytes((off4 + 4L), 4L)
+                private val off6: Long = alignUpBytes((off5 + ((n).toLong() * (PrimitiveLayouts.USIZE32).strideBytes)), 4L)
+                private val off7: Long = alignUpBytes((off6 + ((n).toLong() * (PrimitiveLayouts.USIZE32).strideBytes)), 4L)
+                private val off8: Long = alignUpBytes((off7 + ((MAX_DIMS).toLong() * (PrimitiveLayouts.USIZE32).strideBytes)), 4L)
+                override val sizeBytes: Long = alignUpBytes((off8 + 4L), 4L)
                 override fun readNative(addr: Long): NdIter =
                     NdIter(
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (N).toInt())
-                        ).readNative(addr + 8L).toIntArray(),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt())
-                        ).readNative(addr + off2).toIntArray(),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(
-                                    io.github.kotlinmania.rustlang.core.mem
-                                        .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt()),
-                                    (N).toInt(),
-                                )
-                        ).readNative(addr + off3).map { it.toIntArray() },
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + off4),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (N).toInt())
-                        ).readNative(addr + off5).toIntArray(),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (N).toInt())
-                        ).readNative(addr + off6).toIntArray(),
-                        (
-                            io.github.kotlinmania.rustlang.core.mem
-                                .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt())
-                        ).readNative(addr + off7).toIntArray(),
-                        (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).readNative(addr + off8),
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
+                        (PrimitiveArrayLayouts.intArray((n).toInt())).readNative(addr + 4L),
+                        (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).readNative(addr + off2),
+                        (fixedListTypeLayout(PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt()), (n).toInt())).readNative(addr + off3),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + off4),
+                        (PrimitiveArrayLayouts.intArray((n).toInt())).readNative(addr + off5),
+                        (PrimitiveArrayLayouts.intArray((n).toInt())).readNative(addr + off6),
+                        (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).readNative(addr + off7),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + off8),
                     )
                 override fun writeNative(addr: Long, value: NdIter) {
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr, value.innerSize)
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (N).toInt())
-                    ).writeNative(addr + 8L, value.innerStrides.toList())
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt())
-                    ).writeNative(addr + off2, value.outerDims.toList())
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(
-                                io.github.kotlinmania.rustlang.core.mem
-                                    .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt()),
-                                (N).toInt(),
-                            )
-                    ).writeNative(addr + off3, value.outerStrides.map { it.toList() })
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + off4, value.outerLen)
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (N).toInt())
-                    ).writeNative(addr + off5, value.startOffsets.toList())
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (N).toInt())
-                    ).writeNative(addr + off6, value.offsets.toList())
-                    (
-                        io.github.kotlinmania.rustlang.core.mem
-                            .FixedArrayTypeLayout(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64, (MAX_DIMS).toInt())
-                    ).writeNative(addr + off7, value.coords.toList())
-                    (io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.USIZE64).writeNative(addr + off8, value.remaining)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.innerSize)
+                    (PrimitiveArrayLayouts.intArray((n).toInt())).writeNative(addr + 4L, value.innerStrides)
+                    (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).writeNative(addr + off2, value.outerDims)
+                    (fixedListTypeLayout(PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt()), (n).toInt())).writeNative(addr + off3, value.outerStrides)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + off4, value.outerLen)
+                    (PrimitiveArrayLayouts.intArray((n).toInt())).writeNative(addr + off5, value.startOffsets)
+                    (PrimitiveArrayLayouts.intArray((n).toInt())).writeNative(addr + off6, value.offsets)
+                    (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).writeNative(addr + off7, value.coords)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + off8, value.remaining)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): NdIter =
+                    NdIter(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                        (PrimitiveArrayLayouts.intArray((n).toInt())).readBytes(buf, offset + 4),
+                        (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).readBytes(buf, offset + off2.toInt()),
+                        (fixedListTypeLayout(PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt()), (n).toInt())).readBytes(buf, offset + off3.toInt()),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + off4.toInt()),
+                        (PrimitiveArrayLayouts.intArray((n).toInt())).readBytes(buf, offset + off5.toInt()),
+                        (PrimitiveArrayLayouts.intArray((n).toInt())).readBytes(buf, offset + off6.toInt()),
+                        (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).readBytes(buf, offset + off7.toInt()),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + off8.toInt()),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: NdIter) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.innerSize)
+                    (PrimitiveArrayLayouts.intArray((n).toInt())).writeBytes(buf, offset + 4, value.innerStrides)
+                    (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).writeBytes(buf, offset + off2.toInt(), value.outerDims)
+                    (fixedListTypeLayout(PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt()), (n).toInt())).writeBytes(buf, offset + off3.toInt(), value.outerStrides)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + off4.toInt(), value.outerLen)
+                    (PrimitiveArrayLayouts.intArray((n).toInt())).writeBytes(buf, offset + off5.toInt(), value.startOffsets)
+                    (PrimitiveArrayLayouts.intArray((n).toInt())).writeBytes(buf, offset + off6.toInt(), value.offsets)
+                    (PrimitiveArrayLayouts.intArray((MAX_DIMS).toInt())).writeBytes(buf, offset + off7.toInt(), value.coords)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + off8.toInt(), value.remaining)
                 }
             }
 
-        public fun new(layouts: List<Layout>, n: Int): NdIter {
+        public fun new(layouts: List<Layout>, n: Int = layouts.size): NdIter {
             val dims = layouts[0].dims()
             check(dims.len() <= MAX_DIMS) { "rank ${dims.len()} exceeds MAX_DIMS=$MAX_DIMS" }
             for (l in layouts) {
                 check(l.dims() == dims)
             }
             val rank = dims.len()
-            val outDims = List(MAX_DIMS) { 0 }
-            val outStrides = List(n) { List(MAX_DIMS) { 0 } }
+            val outDims = IntArray(MAX_DIMS) { 0 }
+            val outStrides = run { val repeatElem0 = IntArray(MAX_DIMS) { 0 }; MutableList(n) { repeatElem0 } }
             var outLen: Any?
             if (rank == 0) {
                 outDims[0] = 1
@@ -221,11 +189,7 @@ public class NdIter(
                     outStrides[n][0] = layouts[n].stride()[0]
                 }
                 outLen = 1
-                for ((i, d) in dims
-                    .iter()
-                    .mapIndexed { index, item -> Pair(index, item) }
-                    .take(rank)
-                    .skip(1)) {
+                for ((i, d) in dims.iter().mapIndexed { index, item -> Pair(index, item) }.take(rank).skip(1)) {
                     val top = outLen - 1
                     val lastD = outDims[top]
                     val (canMerge1, useInner) =
@@ -256,26 +220,26 @@ public class NdIter(
             // Update inner strides
             val innerIdx = outLen - 1
             val innerSize = outDims[innerIdx]
-            var innerStrides = List(n) { 0 }
+            var innerStrides = IntArray(n) { 0 }
             for (n3 in 0 until n) {
                 innerStrides[n3] = outStrides[n3][innerIdx]
             }
             // Update outer dims
             val outerLen = innerIdx
-            var outerDims = List(MAX_DIMS) { 0 }
-            ((outerDims).slice(0 until outerLen)).copyFromSlice(((outDims).slice(0 until outerLen)))
+            var outerDims = IntArray(MAX_DIMS) { 0 }
+            ((outDims).sliceArray(0 until outerLen)).copyInto(outerDims, destinationOffset = 0)
             // Update outer strides
-            var outerStrides = List(n) { List(MAX_DIMS) { 0 } }
+            var outerStrides = run { val repeatElem1 = IntArray(MAX_DIMS) { 0 }; MutableList(n) { repeatElem1 } }
             for (n4 in 0 until n) {
-                ((outerStrides[n4]).slice(0 until outerLen)).copyFromSlice(((outStrides[n4]).slice(0 until outerLen)))
+                ((outStrides[n4]).sliceArray(0 until outerLen)).copyInto(outerStrides[n4], destinationOffset = 0)
             }
             // Update offsets
-            var offsets = List(n) { 0 }
+            var offsets = IntArray(n) { 0 }
             for (n5 in 0 until n) {
                 offsets[n5] = layouts[n5].startOffset()
             }
             // Number of outer blocks (product of all dims except the innermost).
-            val remaining = ((outDims).slice(0 until outerLen)).iter().product()
+            val remaining = ((outDims).sliceArray(0 until outerLen)).iter().product()
             return NdIter(innerSize = innerSize, innerStrides = innerStrides, outerDims = outerDims, outerStrides = outerStrides, outerLen = outerLen, startOffsets = offsets, offsets = offsets, coords = IntArray(MAX_DIMS) { 0 }, remaining = remaining)
         }
     }

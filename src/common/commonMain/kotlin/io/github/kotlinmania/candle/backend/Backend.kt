@@ -17,10 +17,11 @@ import io.github.kotlinmania.candle.op.ReduceOp
 import io.github.kotlinmania.candle.op.UnaryOpT
 import io.github.kotlinmania.candle.scalar.Scalar
 import io.github.kotlinmania.candle.shape.Shape
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 // Traits to Define Backend Behavior
 
-public interface BackendStorage<T, Device> {
+public interface BackendStorage<T, out Device> {
     public fun tryClone(arg0: Layout): Result<T>
 
     public fun dtype(): DType
@@ -41,9 +42,9 @@ public interface BackendStorage<T, Device> {
 
     public fun toDtype(arg0: Layout, arg1: DType): Result<T>
 
-    public fun <B : UnaryOpT> unaryImpl(arg0: Layout): Result<T>
+    public fun <B : UnaryOpT<B>> unaryImpl(arg0: Layout): Result<T>
 
-    public fun <B : BinaryOpT> binaryImpl(arg0: T, arg1: Layout, arg2: Layout): Result<T>
+    public fun <B : BinaryOpT<B>> binaryImpl(arg0: T, arg1: Layout, arg2: Layout): Result<T>
 
     public fun whereCond(arg0: Layout, arg1: T, arg2: Layout, arg3: T, arg4: Layout): Result<T>
 
@@ -84,12 +85,12 @@ public interface BackendStorage<T, Device> {
     public fun constSet(arg0: Scalar, arg1: Layout): Result<Unit>
 }
 
-public interface BackendDevice<T, Storage> {
-    public fun new(arg0: Int): Result<T>
+public interface BackendDevice<SelfType, out Storage> {
+    public fun new(arg0: Int): Result<SelfType>
 
     public fun location(): DeviceLocation
 
-    public fun sameDevice(arg0: T): Boolean
+    public fun sameDevice(arg0: SelfType): Boolean
 
     public fun zerosImpl(shape: Shape, dtype: DType): Result<Storage>
 
@@ -101,7 +102,7 @@ public interface BackendDevice<T, Storage> {
      */
     public fun allocUninit(shape: Shape, dtype: DType): Result<Storage>
 
-    public fun <T : WithDType> storageFromSlice(arg0: List<T>): Result<Storage>
+    public fun <T : WithDType<T>> storageFromSlice(arg0: List<T>): Result<Storage>
 
     public fun storageFromCpuStorage(arg0: CpuStorage): Result<Storage>
 

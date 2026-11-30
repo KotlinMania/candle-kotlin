@@ -10,236 +10,126 @@ import io.github.kotlinmania.candle.nditer.NdIter
 import io.github.kotlinmania.candle.stridedindex.StridedBlocks
 import io.github.kotlinmania.candle.utils.barrierPool
 import io.github.kotlinmania.rustlang.core.F16
-import io.github.kotlinmania.rustlang.core.mem.MaybeUninit
-import io.github.kotlinmania.rustlang.core.mem.ObjectSlotLayout
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.mem.UnresolvedTypeLayout
+import io.github.kotlinmania.rustlang.core.mem.linearMutSliceView
+import io.github.kotlinmania.rustlang.core.mem.maybeuninit.MaybeUninit
+import io.github.kotlinmania.rustlang.core.mem.transmuteWithLayouts
+import io.github.kotlinmania.rustlang.core.num.divCeil
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.add
+import io.github.kotlinmania.rustlang.core.ptr.mutptr.len
+import io.github.kotlinmania.rustlang.core.slice.asMutPtr
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 public typealias C = CpuStorage
 
 public interface Map1 {
-    public fun <T : WithDType> f(vs: List<T>, layout: Layout): Result<List<T>>
+    public fun <T : WithDType<T>> f(vs: List<T>, layout: Layout): Result<List<T>>
 
     public fun map(vs: C, layout: Layout): Result<C> {
         return when (vs) {
             is C.U8 -> {
                 val (vs1) = vs
-                Result.Ok(
-                    C.u8(
-                        when (val tryResult = this.f(vs1, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.u8(when (val tryResult = this.f(vs1, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.U32 -> {
                 val (vs2) = vs
-                Result.Ok(
-                    C.u32(
-                        when (val tryResult = this.f(vs2, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.u32(when (val tryResult = this.f(vs2, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.I16 -> {
                 val (vs3) = vs
-                Result.Ok(
-                    C.i16(
-                        when (val tryResult = this.f(vs3, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.i16(when (val tryResult = this.f(vs3, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.I32 -> {
                 val (vs4) = vs
-                Result.Ok(
-                    C.i32(
-                        when (val tryResult = this.f(vs4, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.i32(when (val tryResult = this.f(vs4, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.I64 -> {
                 val (vs5) = vs
-                Result.Ok(
-                    C.i64(
-                        when (val tryResult = this.f(vs5, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.i64(when (val tryResult = this.f(vs5, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.Bf16 -> {
                 val (vs6) = vs
-                Result.Ok(
-                    C.bf16(
-                        when (val tryResult = this.f(vs6, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.bf16(when (val tryResult = this.f(vs6, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.F16 -> {
                 val (vs7) = vs
-                Result.Ok(
-                    C.f16(
-                        when (val tryResult = this.f(vs7, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.f16(when (val tryResult = this.f(vs7, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.F32 -> {
                 val (vs8) = vs
-                Result.Ok(
-                    C.f32(
-                        when (val tryResult = this.f(vs8, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.f32(when (val tryResult = this.f(vs8, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.F64 -> {
                 val (vs9) = vs
-                Result.Ok(
-                    C.f64(
-                        when (val tryResult = this.f(vs9, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.f64(when (val tryResult = this.f(vs9, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             is C.F8e4m3 -> {
                 val (vs10) = vs
-                Result.Ok(
-                    C.f8e4m3(
-                        when (val tryResult = this.f(vs10, layout)) {
-                            is Result.Ok<*> -> tryResult.value
-                            is Result.Err<*> -> return Result.Err(tryResult.error)
-                        },
-                    ),
-                )
+                RustResult.Ok(CpuStorage.f8e4m3(when (val tryResult = this.f(vs10, layout)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err(tryResult.errValue()) }))
             }
             // Dummy types don't support Map1 operations
-            is C.F6e2m3 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
-            is C.F6e3m2 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
-            is C.F4 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
-            is C.F8e8m0 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
+            is C.F6e2m3 -> RustResult.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
+            is C.F6e3m2 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
+            is C.F4 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
+            is C.F8e8m0 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1").bt())
         }
     }
 }
 
 public interface Map1Any {
-    public fun <T : WithDType> f(vs: List<T>, layout: Layout, wrap: (List<T>) -> C): Result<C>
+    public fun <T : WithDType<T>> f(vs: List<T>, layout: Layout, wrap: (List<T>) -> C): Result<C>
 
     public fun map(vs: C, layout: Layout): Result<C> {
         return when (vs) {
             is C.U8 -> {
                 val (vs1) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs1, layout, C.U8)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs1, layout, CpuStorage.U8)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.U32 -> {
                 val (vs2) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs2, layout, C.U32)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs2, layout, CpuStorage.U32)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.I16 -> {
                 val (vs3) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs3, layout, C.I16)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs3, layout, CpuStorage.I16)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.I32 -> {
                 val (vs4) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs4, layout, C.I32)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs4, layout, CpuStorage.I32)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.I64 -> {
                 val (vs5) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs5, layout, C.I64)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs5, layout, CpuStorage.I64)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.Bf16 -> {
                 val (vs6) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs6, layout, C.BF16)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs6, layout, CpuStorage.BF16)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.F16 -> {
                 val (vs7) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs7, layout, C.F16)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs7, layout, CpuStorage.F16)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.F32 -> {
                 val (vs8) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs8, layout, C.F32)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs8, layout, CpuStorage.F32)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.F64 -> {
                 val (vs9) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs9, layout, C.F64)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs9, layout, CpuStorage.F64)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             is C.F8e4m3 -> {
                 val (vs10) = vs
-                Result.Ok(
-                    when (val tryResult = this.f(vs10, layout, C.F8E4M3)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    },
-                )
+                RustResult.Ok<C, Error>(when (val tryResult = this.f(vs10, layout, CpuStorage.F8E4M3)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) })
             }
             // Dummy types don't support Map1Any operations
-            is C.F6e2m3 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
-            is C.F6e3m2 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
-            is C.F4 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
-            is C.F8e8m0 -> Result.Err(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
+            is C.F6e2m3 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
+            is C.F6e3m2 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
+            is C.F4 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
+            is C.F8e8m0 -> RustResult.Err<C, Error>(Error.UnsupportedDTypeForOp(vs.dtype(), "map1any").bt())
         }
     }
 }
@@ -247,7 +137,7 @@ public interface Map1Any {
 public interface Map2 {
     public val OP: String
 
-    public fun <T : WithDType> f(v1: List<T>, l1: Layout, v2: List<T>, l2: Layout): Result<List<T>>
+    public fun <T : WithDType<T>> f(v1: List<T>, l1: Layout, v2: List<T>, l2: Layout): Result<List<T>>
 
     public fun map(v1: C, l1: Layout, v2: C, l2: Layout): Result<C> {
         return run {
@@ -256,124 +146,54 @@ public interface Map2 {
                 matchVal.first is C.U8 && matchVal.second is C.U8 -> {
                     val (v11) = matchVal.first as C.U8
                     val (v21) = matchVal.second as C.U8
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v11, l1, v21, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v11, l1, v21, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.U32 && matchVal.second is C.U32 -> {
                     val (v12) = matchVal.first as C.U32
                     val (v22) = matchVal.second as C.U32
-                    Result.Ok(
-                        C.u32(
-                            when (val tryResult = this.f(v12, l1, v22, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u32(when (val tryResult = this.f(v12, l1, v22, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.I16 && matchVal.second is C.I16 -> {
                     val (v13) = matchVal.first as C.I16
                     val (v23) = matchVal.second as C.I16
-                    Result.Ok(
-                        C.i16(
-                            when (val tryResult = this.f(v13, l1, v23, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.i16(when (val tryResult = this.f(v13, l1, v23, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.I32 && matchVal.second is C.I32 -> {
                     val (v14) = matchVal.first as C.I32
                     val (v24) = matchVal.second as C.I32
-                    Result.Ok(
-                        C.i32(
-                            when (val tryResult = this.f(v14, l1, v24, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.i32(when (val tryResult = this.f(v14, l1, v24, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.I64 && matchVal.second is C.I64 -> {
                     val (v15) = matchVal.first as C.I64
                     val (v25) = matchVal.second as C.I64
-                    Result.Ok(
-                        C.i64(
-                            when (val tryResult = this.f(v15, l1, v25, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.i64(when (val tryResult = this.f(v15, l1, v25, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.Bf16 && matchVal.second is C.Bf16 -> {
                     val (v16) = matchVal.first as C.Bf16
                     val (v26) = matchVal.second as C.Bf16
-                    Result.Ok(
-                        C.bf16(
-                            when (val tryResult = this.f(v16, l1, v26, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.bf16(when (val tryResult = this.f(v16, l1, v26, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F16 && matchVal.second is C.F16 -> {
                     val (v17) = matchVal.first as C.F16
                     val (v27) = matchVal.second as C.F16
-                    Result.Ok(
-                        C.f16(
-                            when (val tryResult = this.f(v17, l1, v27, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.f16(when (val tryResult = this.f(v17, l1, v27, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F32 && matchVal.second is C.F32 -> {
                     val (v18) = matchVal.first as C.F32
                     val (v28) = matchVal.second as C.F32
-                    Result.Ok(
-                        C.f32(
-                            when (val tryResult = this.f(v18, l1, v28, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.f32(when (val tryResult = this.f(v18, l1, v28, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F64 && matchVal.second is C.F64 -> {
                     val (v19) = matchVal.first as C.F64
                     val (v29) = matchVal.second as C.F64
-                    Result.Ok(
-                        C.f64(
-                            when (val tryResult = this.f(v19, l1, v29, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.f64(when (val tryResult = this.f(v19, l1, v29, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F8e4m3 && matchVal.second is C.F8e4m3 -> {
                     val (v110) = matchVal.first as C.F8e4m3
                     val (v210) = matchVal.second as C.F8e4m3
-                    Result.Ok(
-                        C.f8e4m3(
-                            when (val tryResult = this.f(v110, l1, v210, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.f8e4m3(when (val tryResult = this.f(v110, l1, v210, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
-                else -> Result.Err(Error.DTypeMismatchBinaryOp(lhs = v1.dtype(), rhs = v2.dtype(), op = Map2.OP).bt())
+                else -> RustResult.Err<C, Error>(Error.DTypeMismatchBinaryOp(lhs = v1.dtype(), rhs = v2.dtype(), op = Map2.OP).bt())
             }
         }
     }
@@ -382,7 +202,7 @@ public interface Map2 {
 public interface Map2InPlace {
     public val OP: String
 
-    public fun <T : WithDType> f(v1: MutableList<T>, l1: Layout, v2: List<T>, l2: Layout): Result<Unit>
+    public fun <T : WithDType<T>> f(v1: MutableList<T>, l1: Layout, v2: List<T>, l2: Layout): Result<Unit>
 
     public fun map(v1: C, l1: Layout, v2: C, l2: Layout): Result<Unit> {
         run {
@@ -391,101 +211,68 @@ public interface Map2InPlace {
                 matchVal.first is C.U8 && matchVal.second is C.U8 -> {
                     val (v11) = matchVal.first as C.U8
                     val (v21) = matchVal.second as C.U8
-                    when (val tryResult = this.f(v11, l1, v21, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v11, l1, v21, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.U32 && matchVal.second is C.U32 -> {
                     val (v12) = matchVal.first as C.U32
                     val (v22) = matchVal.second as C.U32
-                    when (val tryResult = this.f(v12, l1, v22, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v12, l1, v22, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.I16 && matchVal.second is C.I16 -> {
                     val (v13) = matchVal.first as C.I16
                     val (v23) = matchVal.second as C.I16
-                    when (val tryResult = this.f(v13, l1, v23, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v13, l1, v23, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.I32 && matchVal.second is C.I32 -> {
                     val (v14) = matchVal.first as C.I32
                     val (v24) = matchVal.second as C.I32
-                    when (val tryResult = this.f(v14, l1, v24, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v14, l1, v24, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.I64 && matchVal.second is C.I64 -> {
                     val (v15) = matchVal.first as C.I64
                     val (v25) = matchVal.second as C.I64
-                    when (val tryResult = this.f(v15, l1, v25, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v15, l1, v25, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.Bf16 && matchVal.second is C.Bf16 -> {
                     val (v16) = matchVal.first as C.Bf16
                     val (v26) = matchVal.second as C.Bf16
-                    when (val tryResult = this.f(v16, l1, v26, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v16, l1, v26, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.F16 && matchVal.second is C.F16 -> {
                     val (v17) = matchVal.first as C.F16
                     val (v27) = matchVal.second as C.F16
-                    when (val tryResult = this.f(v17, l1, v27, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v17, l1, v27, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.F32 && matchVal.second is C.F32 -> {
                     val (v18) = matchVal.first as C.F32
                     val (v28) = matchVal.second as C.F32
-                    when (val tryResult = this.f(v18, l1, v28, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v18, l1, v28, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.F64 && matchVal.second is C.F64 -> {
                     val (v19) = matchVal.first as C.F64
                     val (v29) = matchVal.second as C.F64
-                    when (val tryResult = this.f(v19, l1, v29, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v19, l1, v29, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 matchVal.first is C.F8e4m3 && matchVal.second is C.F8e4m3 -> {
                     val (v110) = matchVal.first as C.F8e4m3
                     val (v210) = matchVal.second as C.F8e4m3
-                    when (val tryResult = this.f(v110, l1, v210, l2)) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = this.f(v110, l1, v210, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
                 else -> {
                     val v111 = matchVal.first
                     val v211 = matchVal.second
-                    when (val tryResult = Result.Err(Error.DTypeMismatchBinaryOp(lhs = v111.dtype(), rhs = v211.dtype(), op = Map2InPlace.OP).bt())) {
-                        is Result.Ok<*> -> tryResult.value
-                        is Result.Err<*> -> return Result.Err(tryResult.error)
-                    }
+                    when (val tryResult = RustResult.Err<Unit, Error>(Error.DTypeMismatchBinaryOp(lhs = v111.dtype(), rhs = v211.dtype(), op = Map2InPlace.OP).bt())) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<Unit, Error>(tryResult.errValue()) }
                 }
             }
         }
-        return Result.Ok(Unit)
+        return RustResult.Ok<Unit, Error>(Unit)
     }
 }
 
 public interface Map2U8 {
     public val OP: String
 
-    public fun <T : WithDType> f(v1: List<T>, l1: Layout, v2: List<T>, l2: Layout): Result<List<UByte>>
+    public fun <T : WithDType<T>> f(v1: List<T>, l1: Layout, v2: List<T>, l2: Layout): Result<List<UByte>>
 
     public fun map(v1: C, l1: Layout, v2: C, l2: Layout): Result<C> {
         return run {
@@ -494,124 +281,54 @@ public interface Map2U8 {
                 matchVal.first is C.U8 && matchVal.second is C.U8 -> {
                     val (v11) = matchVal.first as C.U8
                     val (v21) = matchVal.second as C.U8
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v11, l1, v21, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v11, l1, v21, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.U32 && matchVal.second is C.U32 -> {
                     val (v12) = matchVal.first as C.U32
                     val (v22) = matchVal.second as C.U32
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v12, l1, v22, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v12, l1, v22, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.I16 && matchVal.second is C.I16 -> {
                     val (v13) = matchVal.first as C.I16
                     val (v23) = matchVal.second as C.I16
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v13, l1, v23, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v13, l1, v23, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.I32 && matchVal.second is C.I32 -> {
                     val (v14) = matchVal.first as C.I32
                     val (v24) = matchVal.second as C.I32
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v14, l1, v24, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v14, l1, v24, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.I64 && matchVal.second is C.I64 -> {
                     val (v15) = matchVal.first as C.I64
                     val (v25) = matchVal.second as C.I64
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v15, l1, v25, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v15, l1, v25, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.Bf16 && matchVal.second is C.Bf16 -> {
                     val (v16) = matchVal.first as C.Bf16
                     val (v26) = matchVal.second as C.Bf16
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v16, l1, v26, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v16, l1, v26, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F16 && matchVal.second is C.F16 -> {
                     val (v17) = matchVal.first as C.F16
                     val (v27) = matchVal.second as C.F16
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v17, l1, v27, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v17, l1, v27, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F32 && matchVal.second is C.F32 -> {
                     val (v18) = matchVal.first as C.F32
                     val (v28) = matchVal.second as C.F32
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v18, l1, v28, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v18, l1, v28, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F64 && matchVal.second is C.F64 -> {
                     val (v19) = matchVal.first as C.F64
                     val (v29) = matchVal.second as C.F64
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v19, l1, v29, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v19, l1, v29, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
                 matchVal.first is C.F8e4m3 && matchVal.second is C.F8e4m3 -> {
                     val (v110) = matchVal.first as C.F8e4m3
                     val (v210) = matchVal.second as C.F8e4m3
-                    Result.Ok(
-                        C.u8(
-                            when (val tryResult = this.f(v110, l1, v210, l2)) {
-                                is Result.Ok<*> -> tryResult.value
-                                is Result.Err<*> -> return Result.Err(tryResult.error)
-                            },
-                        ),
-                    )
+                    RustResult.Ok<C, Error>(CpuStorage.u8(when (val tryResult = this.f(v110, l1, v210, l2)) { is RustResult.Ok<*, *> -> tryResult.okValue(); is RustResult.Err<*, *> -> return RustResult.Err<C, Error>(tryResult.errValue()) }))
                 }
-                else -> Result.Err(Error.DTypeMismatchBinaryOp(lhs = v1.dtype(), rhs = v2.dtype(), op = Map2U8.OP).bt())
+                else -> RustResult.Err<C, Error>(Error.DTypeMismatchBinaryOp(lhs = v1.dtype(), rhs = v2.dtype(), op = Map2U8.OP).bt())
             }
         }
     }
@@ -620,7 +337,7 @@ public interface Map2U8 {
 public fun <T, U> binaryMap(lhsL: Layout, rhsL: Layout, lhs: List<T>, rhs: List<T>, f: (T, T) -> U): List<U> {
     val elCount = lhsL.shape().elemCount()
     val result: List<U> = ArrayList(elCount)
-    val ndIter = NdIter.new(listOf(lhsL, rhsL))
+    val ndIter = NdIter.new(listOf(lhsL, rhsL), 2)
     val innerSize = ndIter.innerSize
     val (innerLs, innerRs) = ndIter.innerStrides
     for ((lhsOff, rhsOff) in ndIter) {
@@ -638,9 +355,9 @@ public fun <T> binaryMapVec(lhsL: Layout, rhsL: Layout, lhs: List<T>, rhs: List<
     val ysToSet =
         run {
             val s = ys.spareCapacityMut()
-            transmute<MutableList<MaybeUninit<T>>, MutableList<T>>(s)
+            transmuteWithLayouts<MutableList<MaybeUninit<T>>, MutableList<T>>(s, UnresolvedTypeLayout<MutableList<MaybeUninit<T>>>(), UnresolvedTypeLayout<MutableList<T>>())
         }
-    val ndIter = NdIter.new(listOf(lhsL, rhsL))
+    val ndIter = NdIter.new(listOf(lhsL, rhsL), 2)
     val innerSize = ndIter.innerSize
     val (innerLs, innerRs) = ndIter.innerStrides
     var dstOff = 0
@@ -648,10 +365,10 @@ public fun <T> binaryMapVec(lhsL: Layout, rhsL: Layout, lhs: List<T>, rhs: List<
         run {
             val matchVal = Pair(innerLs, innerRs)
             when {
-                matchVal.first == 1 && matchVal.second == 1 -> fVec(((lhs).slice(lhsOff until lhsOff + innerSize)), ((rhs).slice(rhsOff until rhsOff + innerSize)), ((ysToSet).slice(dstOff until dstOff + innerSize)))
+                matchVal.first == 1 && matchVal.second == 1 -> fVec(((lhs).subList(lhsOff, lhsOff + innerSize)), ((rhs).subList(rhsOff, rhsOff + innerSize)), ((ysToSet).subList(dstOff, dstOff + innerSize)))
                 matchVal.first == 1 && matchVal.second == 0 -> {
                     val r = rhs[rhsOff]
-                    fScalarVec(r, ((lhs).slice(lhsOff until lhsOff + innerSize)), ((ysToSet).slice(dstOff until dstOff + innerSize)))
+                    fScalarVec(r, ((lhs).subList(lhsOff, lhsOff + innerSize)), ((ysToSet).subList(dstOff, dstOff + innerSize)))
                 }
                 matchVal.first == 0 && matchVal.second == 1 -> {
                     val l = lhs[lhsOff]
@@ -678,7 +395,7 @@ public fun <T, U> unaryMap(vs: List<T>, layout: Layout, f: (T) -> U): List<U> =
         is StridedBlocks.SingleBlock -> {
             val startOffset = matchVal.startOffset
             val len = matchVal.len
-            ((vs).slice(startOffset until startOffset + len)).map({ v -> f(v) }).toMutableList()
+            ((vs).subList(startOffset, startOffset + len)).map({ v -> f(v) }).toMutableList()
         }
         is StridedBlocks.UniformBlocks -> {
             val startOffset1 = matchVal.startOffset
@@ -731,8 +448,8 @@ public fun <T, U> unaryMapVec(vs: List<T>, layout: Layout, f: (T) -> U, fVec: (L
             val len = matchVal.len
             var ys: List<U> = ArrayList(len)
             val ysToSet = ys.spareCapacityMut()
-            val ysToSet1 = transmute<MutableList<MaybeUninit<U>>, MutableList<U>>(ysToSet)
-            fVec(((vs).slice(startOffset until startOffset + len)), ysToSet1)
+            val ysToSet1 = transmuteWithLayouts<MutableList<MaybeUninit<U>>, MutableList<U>>(ysToSet, UnresolvedTypeLayout<MutableList<MaybeUninit<U>>>(), UnresolvedTypeLayout<MutableList<U>>())
+            fVec(((vs).subList(startOffset, startOffset + len)), ysToSet1)
             // SAFETY: values are all set by fVec.
             ys.setLen(len)
             ys
@@ -753,11 +470,11 @@ public fun <T, U> unaryMapVec(vs: List<T>, layout: Layout, f: (T) -> U, fVec: (L
             } else {
                 val ys1: List<U> = ArrayList(elCount)
                 val ysToSet2 = ys1.spareCapacityMut()
-                val ysToSet3 = transmute<MutableList<MaybeUninit<U>>, MutableList<U>>(ysToSet2)
+                val ysToSet3 = transmuteWithLayouts<MutableList<MaybeUninit<U>>, MutableList<U>>(ysToSet2, UnresolvedTypeLayout<MutableList<MaybeUninit<U>>>(), UnresolvedTypeLayout<MutableList<U>>())
                 var dstIndex = 0
                 for (i1 in 0 until count) {
                     val srcStart = startOffset1 + i1 * srcStride
-                    fVec(((vs).slice(srcStart until srcStart + blockLen)), ((ysToSet3).slice(dstIndex until dstIndex + blockLen)))
+                    fVec(((vs).subList(srcStart, srcStart + blockLen)), ((ysToSet3).subList(dstIndex, dstIndex + blockLen)))
                     dstIndex += blockLen
                 }
                 // SAFETY: values are all set by fVec.
@@ -780,11 +497,11 @@ public fun <T, U> unaryMapVec(vs: List<T>, layout: Layout, f: (T) -> U, fVec: (L
             } else {
                 val ys2: List<U> = ArrayList(elCount1)
                 val ysToSet4 = ys2.spareCapacityMut()
-                val ysToSet5 = transmute<MutableList<MaybeUninit<U>>, MutableList<U>>(ysToSet4)
+                val ysToSet5 = transmuteWithLayouts<MutableList<MaybeUninit<U>>, MutableList<U>>(ysToSet4, UnresolvedTypeLayout<MutableList<MaybeUninit<U>>>(), UnresolvedTypeLayout<MutableList<U>>())
                 var dstIndex1 = 0
                 for (srcIndex in blockStartIndex) {
-                    val vs1 = ((vs).slice(srcIndex until srcIndex + blockLen1))
-                    val ys3 = ((ysToSet5).slice(dstIndex1 until dstIndex1 + blockLen1))
+                    val vs1 = ((vs).subList(srcIndex, srcIndex + blockLen1))
+                    val ys3 = ((ysToSet5).subList(dstIndex1, dstIndex1 + blockLen1))
                     fVec(vs1, ys3)
                     dstIndex1 += blockLen1
                 }
@@ -807,17 +524,17 @@ public fun <T, U> unaryMapVecPar(vs: List<T>, layout: Layout, f: (T) -> U, fVec:
             val startOffset = matchVal.startOffset
             val len = matchVal.len
             if (len >= PAR_ELEMWISE_MIN) {
-                val src = ((vs).slice(startOffset until startOffset + len))
+                val src = ((vs).subList(startOffset, startOffset + len))
                 val ys: List<U> = ArrayList(len)
-                val ysPtr = ys.asMutPtr().toInt()
+                val ysPtr = ys.asMutPtr().rawAddress.toInt()
                 val nUnits = len.divCeil(PAR_ELEMWISE_CHUNK)
                 barrierPool().executeChunked(nUnits, { range ->
                     val ysPtr1 = MutPtr(ysPtr.toLong())
                     for (unit in range) {
                         val lo = unit * PAR_ELEMWISE_CHUNK
                         val hi = len.min(lo + PAR_ELEMWISE_CHUNK)
-                        val dst = fromRawPartsMut(MutPtr((ysPtr1).rawAddress + ((lo).toLong() * (ObjectSlotLayout<U>()).strideBytes)), hi - lo)
-                        fVec(((src).slice(lo until hi)), dst)
+                        val dst = linearMutSliceView(ysPtr1.add(lo, UnresolvedTypeLayout<U>()), (hi - lo).toInt(), UnresolvedTypeLayout<U>())
+                        fVec(((src).subList(lo, hi)), dst)
                     }
                 })
                 // SAFETY: every element is written by exactly one unit.
@@ -835,12 +552,12 @@ public fun <T> binaryMapVecPar(lhsL: Layout, rhsL: Layout, lhs: List<T>, rhs: Li
     if (elCount < PAR_ELEMWISE_MIN) {
         return binaryMapVec(lhsL, rhsL, lhs, rhs, f, fVec, fScalarVec)
     }
-    val ndIter = NdIter.new(listOf(lhsL, rhsL))
+    val ndIter = NdIter.new(listOf(lhsL, rhsL), 2)
     val innerSize = ndIter.innerSize
     val (lhsStride, rhsStride) = ndIter.innerStrides
     check(innerSize > 0)
     val ys: List<T> = ArrayList(elCount)
-    val ysPtr = ys.asMutPtr().toInt()
+    val ysPtr = ys.asMutPtr().rawAddress.toInt()
     val nUnits = elCount.divCeil(PAR_ELEMWISE_CHUNK)
     barrierPool().executeChunked(nUnits, { range ->
         val ysPtr1 = MutPtr(ysPtr.toLong())
@@ -848,23 +565,23 @@ public fun <T> binaryMapVecPar(lhsL: Layout, rhsL: Layout, lhs: List<T>, rhs: Li
             var dstOffset = unit * PAR_ELEMWISE_CHUNK
             val hi = elCount.min(dstOffset + PAR_ELEMWISE_CHUNK)
             var innerOffset = dstOffset % innerSize
-            val ndIter1 = NdIter.new(listOf(lhsL, rhsL))
+            val ndIter1 = NdIter.new(listOf(lhsL, rhsL), 2)
             var offsets = ndIter1.nth(dstOffset / innerSize).expect("logical output offset must map to an NdIter block")
             while (dstOffset < hi) {
                 val len = (innerSize - innerOffset).min(hi - dstOffset)
                 val lhsOffset = offsets[0] + innerOffset * lhsStride
                 val rhsOffset = offsets[1] + innerOffset * rhsStride
                 // SAFETY: work units own disjoint output ranges, all written before setLen.
-                val dst = fromRawPartsMut(MutPtr((ysPtr1).rawAddress + ((dstOffset).toLong() * (ObjectSlotLayout<T>()).strideBytes)), len)
+                val dst = linearMutSliceView(ysPtr1.add(dstOffset, UnresolvedTypeLayout<T>()), len.toInt(), UnresolvedTypeLayout<T>())
                 run {
                     val matchVal = Pair(lhsStride, rhsStride)
                     when {
-                        matchVal.first == 1 && matchVal.second == 1 -> fVec(((lhs).slice(lhsOffset until lhsOffset + len)), ((rhs).slice(rhsOffset until rhsOffset + len)), dst)
+                        matchVal.first == 1 && matchVal.second == 1 -> fVec(((lhs).subList(lhsOffset, lhsOffset + len)), ((rhs).subList(rhsOffset, rhsOffset + len)), dst)
                         matchVal.first == 1 && matchVal.second == 0 -> {
-                            fScalarVec(rhs[rhsOffset], ((lhs).slice(lhsOffset until lhsOffset + len)), dst)
+                            fScalarVec(rhs[rhsOffset], ((lhs).subList(lhsOffset, lhsOffset + len)), dst)
                         }
                         else -> {
-                            for ((i, dst1) in dst.iterMut().mapIndexed { index, item -> Pair(index, item) }) {
+                            for ((i, dst1) in dst.mapIndexed { index, item -> Pair(index, item) }) {
                                 dst1 = f(lhs[lhsOffset + i * lhsStride], rhs[rhsOffset + i * rhsStride])
                             }
                         }

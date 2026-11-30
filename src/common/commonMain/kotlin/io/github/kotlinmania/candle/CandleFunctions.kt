@@ -2,6 +2,8 @@ package io.github.kotlinmania.candle
 
 import io.github.kotlinmania.candle.error.Result
 import io.github.kotlinmania.candle.tensor.Tensor
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.result.Result as RustResult
 
 public fun Int.toUsize2(): Pair<Int, Int> = Pair(this, this)
 
@@ -11,9 +13,9 @@ public fun ((Tensor) -> Result<Tensor>).forward(xs: Tensor): Result<Tensor> = th
 
 public fun <M : Module> M?.forward(xs: Tensor): Result<Tensor> =
     when (this) {
-        null -> Result.Ok(xs.clone())
+        null -> RustResult.Ok(xs.clone())
         else -> {
-            val m = this
+            val m = this!!
             m.forward(xs)
         }
     }
