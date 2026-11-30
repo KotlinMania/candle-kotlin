@@ -20,7 +20,6 @@ import io.github.kotlinmania.build.SwiftExportSupport
 import io.github.kotlinmania.build.VerificationSupport
 import org.gradle.api.GradleException
 import org.gradle.api.artifacts.VersionCatalogsExtension
-import org.gradle.api.attributes.Usage
 import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.api.publish.maven.tasks.AbstractPublishToMaven
 import org.gradle.api.tasks.Copy
@@ -34,7 +33,6 @@ import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
-import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.jetbrains.kotlin.gradle.plugin.KotlinTarget
 import org.jetbrains.kotlin.gradle.plugin.mpp.AbstractExecutable
 import org.jetbrains.kotlin.gradle.plugin.mpp.DisableCacheInKotlinVersion
@@ -892,51 +890,6 @@ kotlin {
             }
     }
 
-    val appleFeatureTargets =
-        setOf(
-            "macosArm64",
-            "iosArm64",
-            "iosSimulatorArm64",
-            "tvosArm64",
-            "tvosSimulatorArm64",
-            "watchosDeviceArm64",
-            "watchosSimulatorArm64",
-        )
-    val featureTargetMatrix =
-        linkedMapOf(
-            "metal" to appleFeatureTargets,
-            "accelerate" to appleFeatureTargets,
-            "cuda" to setOf("linuxX64", "linuxArm64", "mingwX64", "jvm"),
-            "cudnn" to setOf("linuxX64", "linuxArm64", "mingwX64", "jvm"),
-            "cutile" to setOf("linuxX64", "linuxArm64", "mingwX64", "jvm"),
-            "mkl" to setOf("linuxX64", "mingwX64", "jvm"),
-        )
-    val featureCompilationRecords = mutableListOf<Triple<KotlinTarget, String, org.jetbrains.kotlin.gradle.plugin.KotlinCompilation<*>>>()
-
-    fun KotlinTarget.configureFeaturePartitionCompilations() {
-        val mainComp = compilations.getByName("main")
-        featureTargetMatrix.forEach { (featureName, eligibleTargets) ->
-            if (name !in eligibleTargets) return@forEach
-            val featureCap = featureName.replaceFirstChar { it.uppercase() }
-            val cudaComp =
-                if (featureName == "cudnn" || featureName == "cutile") {
-                    compilations.findByName("featureCuda")
-                } else {
-                    null
-                }
-            val featureComp =
-                compilations.create("feature$featureCap") {
-                    associateWith(mainComp)
-                    cudaComp?.let { associateWith(it) }
-                }
-            featureCompilationRecords += Triple(this, featureName, featureComp)
-        }
-    }
-
-    targets.configureEach {
-        configureFeaturePartitionCompilations()
-    }
-
     // Source set hierarchy and per-source-set dependency declarations aligned with official Kotlin docs:
     //   https://kotlinlang.org/docs/multiplatform/multiplatform-hierarchy.html
     //   https://kotlinlang.org/docs/multiplatform/multiplatform-advanced-project-structure.html#dependson-and-source-set-hierarchies
@@ -947,104 +900,6 @@ kotlin {
             resources.setSrcDirs(listOf("$relPath/resources"))
         }
         val projectNsPath = projectNamespace.replace(".", "/")
-
-        // Exclude feature-gated FFI actuals from the base main compilation; they compile in feature* compilations.
-        listOf("nativeMain", "jvmMain", "androidMain", "jsMain", "wasmJsMain", "wasmWasiMain").forEach { ssName ->
-            findByName(ssName)?.kotlin?.exclude(
-                "**/accelerate/Accelerate*Actuals.kt",
-                "**/mkl/Mkl*Actuals.kt",
-            )
-        }
-
-        // Architecture-partitioned intermediate source sets (from src/targets/<arch>/commonMain/kotlin).
-        val targetAarch64Main = maybeCreate("targetAarch64Main")
-        findByName("nativeMain")?.let { targetAarch64Main.dependsOn(it) }
-        targetAarch64Main.kotlin.setSrcDirs(listOf("src/targets/aarch64/commonMain/kotlin"))
-        listOf(
-            "macosArm64Main",
-            "iosArm64Main",
-            "iosSimulatorArm64Main",
-            "tvosArm64Main",
-            "tvosSimulatorArm64Main",
-            "watchosDeviceArm64Main",
-            "watchosSimulatorArm64Main",
-            "linuxArm64Main",
-            "androidNativeArm64Main",
-        ).forEach { ssName ->
-            findByName(ssName)?.dependsOn(targetAarch64Main)
-        }
-
-        val targetX8664Main = maybeCreate("targetX8664Main")
-        findByName("nativeMain")?.let { targetX8664Main.dependsOn(it) }
-        targetX8664Main.kotlin.setSrcDirs(listOf("src/targets/x86_64/commonMain/kotlin"))
-        listOf("linuxX64Main", "mingwX64Main", "androidNativeX64Main").forEach { ssName ->
-            findByName(ssName)?.dependsOn(targetX8664Main)
-        }
-
-        val targetWasm32Main = maybeCreate("targetWasm32Main")
-        targetWasm32Main.dependsOn(commonMain.get())
-        targetWasm32Main.kotlin.setSrcDirs(listOf("src/targets/wasm32/commonMain/kotlin"))
-        listOf("wasmJsMain", "wasmWasiMain").forEach { ssName ->
-            findByName(ssName)?.dependsOn(targetWasm32Main)
-        }
-
-        // Feature-partitioned source sets (src/features/<feature>/commonMain/kotlin) and capability KLIB inputs.
-        val featureBundleAliases =
-            linkedMapOf(
-                "metal" to "candle-feature-metal",
-                "accelerate" to "candle-feature-accelerate",
-                "cuda" to "candle-feature-cuda",
-                "cudnn" to "candle-feature-cuda",
-                "cutile" to "candle-feature-cuda",
-                "mkl" to "candle-feature-mkl",
-            )
-        val featureCommonSourceSets =
-            featureBundleAliases.mapValues { (featureName, bundleAlias) ->
-                val featureCap = featureName.replaceFirstChar { it.uppercase() }
-                maybeCreate("feature${featureCap}CommonMain").apply {
-                    kotlin.setSrcDirs(listOf("src/features/$featureName/commonMain/kotlin"))
-                    dependencies {
-                        commonMainDependencyBundle?.let { implementation(it) }
-                        commonMainApiDependencyBundle?.let { implementation(it) }
-                        implementation(
-                            versionCatalog.findBundle(bundleAlias).orElseThrow {
-                                GradleException("Missing libs bundle '$bundleAlias'")
-                            },
-                        )
-                    }
-                }
-            }
-        val featureAccelerateNativeMain =
-            maybeCreate("featureAccelerateNativeMain").apply {
-                dependsOn(featureCommonSourceSets.getValue("accelerate"))
-                kotlin.setSrcDirs(listOf("src/native/nativeMain/kotlin"))
-                kotlin.include("**/accelerate/AccelerateNativeActuals.kt")
-            }
-        val featureMklNativeMain =
-            maybeCreate("featureMklNativeMain").apply {
-                dependsOn(featureCommonSourceSets.getValue("mkl"))
-                kotlin.setSrcDirs(listOf("src/native/nativeMain/kotlin"))
-                kotlin.include("**/mkl/MklNativeActuals.kt")
-            }
-        featureCompilationRecords.forEach { (target, featureName, featureComp) ->
-            val targetSs = featureComp.defaultSourceSet
-            when {
-                featureName == "accelerate" && target is KotlinNativeTarget -> {
-                    targetSs.dependsOn(featureAccelerateNativeMain)
-                }
-                featureName == "mkl" && target is KotlinNativeTarget -> {
-                    targetSs.dependsOn(featureMklNativeMain)
-                }
-                featureName == "mkl" && target.name == "jvm" -> {
-                    targetSs.dependsOn(featureCommonSourceSets.getValue(featureName))
-                    targetSs.kotlin.setSrcDirs(listOf("src/jvm/jvmMain/kotlin"))
-                    targetSs.kotlin.include("**/mkl/MklJvmActuals.kt")
-                }
-                else -> {
-                    targetSs.dependsOn(featureCommonSourceSets.getValue(featureName))
-                }
-            }
-        }
         commonMain.dependencies {
             commonMainDependencyBundle?.let { implementation(it) }
             commonMainApiDependencyBundle?.let { api(it) }
@@ -1205,56 +1060,6 @@ kotlin {
 }
 
 IdeSourceSetSupport.configure(project)
-
-// Expose target-scoped feature KLIB/JAR compilations as capability-tagged outgoing Gradle variants
-// (group:artifact-<feature>:version) so consumers can select features without duplicate IdSignatures.
-val featurePartitionCompileTasks = mutableListOf<Any>()
-kotlin.targets.forEach { target ->
-    val targetApiElements = configurations.findByName(target.apiElementsConfigurationName)
-    target.compilations
-        .matching { it.name.startsWith("feature") }
-        .forEach { featureComp ->
-            val featureSuffix = featureComp.name.removePrefix("feature")
-            val featureName = featureSuffix.lowercase()
-            val configName = "${target.name}Feature${featureSuffix}ApiElements"
-            val outgoingArtifact: Any =
-                if (target is KotlinNativeTarget) {
-                    featureComp.compileTaskProvider
-                } else {
-                    tasks.register<Jar>("${target.name}Feature${featureSuffix}Jar") {
-                        group = "build"
-                        archiveClassifier.set("${target.name}-feature-$featureName")
-                        from(featureComp.output.classesDirs)
-                    }
-                }
-            configurations.create(configName) {
-                isCanBeConsumed = true
-                isCanBeResolved = false
-                outgoing.capability("${project.group}:$publishProjectName-$featureName:${project.version}")
-                targetApiElements?.attributes?.let { srcAttrs ->
-                    srcAttrs.getAttribute(Usage.USAGE_ATTRIBUTE)?.let {
-                        attributes.attribute(Usage.USAGE_ATTRIBUTE, it)
-                    }
-                    srcAttrs.getAttribute(KotlinPlatformType.attribute)?.let {
-                        attributes.attribute(KotlinPlatformType.attribute, it)
-                    }
-                    if (target is KotlinNativeTarget) {
-                        srcAttrs.getAttribute(KotlinNativeTarget.konanTargetAttribute)?.let {
-                            attributes.attribute(KotlinNativeTarget.konanTargetAttribute, it)
-                        }
-                    }
-                }
-                outgoing.artifact(outgoingArtifact)
-            }
-            featurePartitionCompileTasks += featureComp.compileTaskProvider
-        }
-}
-
-tasks.register("compileFeaturePartitions") {
-    group = "build"
-    description = "Compiles all target-scoped feature KLIB/JAR partitions."
-    dependsOn(featurePartitionCompileTasks)
-}
 
 allOpen {
     annotation("org.openjdk.jmh.annotations.State")
