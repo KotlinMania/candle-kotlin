@@ -1,22 +1,50 @@
-// Entry point for the candle N-API native module
-// Shared between Kotlin/JS (nodeMain) and Kotlin/WASM (wasmJsMain via Node.js)
+const platformMap = { darwin: 'macos', linux: 'linux', win32: 'windows' };
+const archMap = { arm64: 'aarch64', x64: 'x86_64' };
+const hostSlug =
+    platformMap[process.platform] && archMap[process.arch]
+        ? `${platformMap[process.platform]}-${archMap[process.arch]}`
+        : null;
+const preferDebug =
+    process.env.KOTLINMANIA_FFI_DEBUG === '1' ||
+    String(process.env.KOTLINMANIA_FFI_DEBUG || '').toLowerCase() === 'true';
 
-if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-    const nodeRequire = eval('require');
-    try {
-        module.exports = nodeRequire(__dirname + '/build/Release/candle_native.node');
-    } catch (err) {
-        try {
-            module.exports = nodeRequire(__dirname + '/build/Debug/candle_native.node');
-        } catch (err2) {
-            throw new Error(
-                'Could not load candle_native addon. ' +
-                'Run `npm install` or `node-gyp rebuild` in src/js/node-candle/dist directory.\n' +
-                'Original error: ' + err.message + '\n' +
-                'Debug error: ' + err2.message
-            );
-        }
+const candidates = [];
+if (hostSlug) {
+    if (preferDebug) {
+        candidates.push(`./prebuilds/${hostSlug}/debug/process.versions.node`);
+        candidates.push(`./prebuilds/${hostSlug}/debug/candle_native.node`);
+        candidates.push(`./prebuilds/${hostSlug}/process.versions.node`);
+        candidates.push(`./prebuilds/${hostSlug}/candle_native.node`);
+    } else {
+        candidates.push(`./prebuilds/${hostSlug}/process.versions.node`);
+        candidates.push(`./prebuilds/${hostSlug}/candle_native.node`);
+        candidates.push(`./prebuilds/${hostSlug}/debug/process.versions.node`);
+        candidates.push(`./prebuilds/${hostSlug}/debug/candle_native.node`);
     }
-} else {
-    module.exports = {};
 }
+if (preferDebug) {
+    candidates.push('./build/Debug/process.versions.node');
+    candidates.push('./build/Debug/candle_native.node');
+    candidates.push('./build/Release/process.versions.node');
+    candidates.push('./build/Release/candle_native.node');
+} else {
+    candidates.push('./build/Release/process.versions.node');
+    candidates.push('./build/Release/candle_native.node');
+    candidates.push('./build/Debug/process.versions.node');
+    candidates.push('./build/Debug/candle_native.node');
+}
+
+let loaded = null;
+const errors = [];
+for (const candidate of candidates) {
+    try {
+        loaded = require(candidate);
+        break;
+    } catch (err) {
+        errors.push(`${candidate}: ${err.message}`);
+    }
+}
+if (!loaded) {
+    throw new Error('Could not load process.versions.node addon:\n' + errors.join('\n'));
+}
+module.exports = loaded;
